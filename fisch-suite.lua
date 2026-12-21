@@ -1,13 +1,13 @@
 --!nocheck
 -- language: Luau (Roblox executor script)
--- game: Fisch — suite auto-fish v4.3
+-- game: Fisch — suite auto-fish v4.4
 -- executor: Delta (VIM key + klik koordinat; fallback mouse1press)
 -- jejak: tanpa hook / metatable / UI inti; GUI di PlayerGui nama generik
 -- kalibrasi live dump v2 + source client Fisch v608:
 --   rod    = Tool tag 'RodTool' / nama '... Rod' di Backpack atau Character
 --   bobber = MeshPart tag 'BobberPart' (attr EquippedBobber=Stock)
---   shake  = ScreenGui 'shakeui' -> safezone.default; Enter/klik UI, verifikasi ripple/gerak tombol.
---            tidak menganggap FireServer sukses sebagai tanda shake diterima.
+--   shake  = RemoteEvent RE/LureShake/Shake berulang sesuai cooldown selama shakeui aktif;
+--            fallback ke Enter/klik setelah batas percobaan. Pemanggilan remote bukan bukti server menerima.
 --   reel   = ScreenGui 'reel' -> bar.fish vs bar.playerbar; kontrol lewat input minigame normal.
 -- pemakaian: khusus akun alt. F1 toggle auto-fish, F2 sembunyikan/tampilkan GUI.
 
@@ -37,7 +37,8 @@ local CFG = {
 
     autoShake       = true,   -- shake otomatis selama menunggu gigitan
     shakeKey        = Enum.KeyCode.Return, -- ContextActionService LureShakeClick (Enter)
-    shakeGap        = { 0.28, 0.34 },      -- harus > cooldown game 0.25/ShakeScale
+    shakeGap        = { 0.28, 0.34 },      -- di atas cooldown game 0.25/ShakeScale
+    shakeRemoteLimit = 16,                 -- batas panggilan remote per satu shakeui
     shakeSkipChance = 0.12,                -- sesekali lewatkan 1 kesempatan (manusiawi)
 
     autoReel        = true,             -- kontrol reel lewat input UI normal
@@ -324,7 +325,36 @@ local function rippleSet(zone)
     return set
 end
 
-local shakeRuntime = { mode = nil, warned = false, modeLogged = false }
+local shakeRuntime = {
+    mode = nil,
+    warned = false,
+    remoteLogged = false,
+    inputLogged = false,
+    limitLogged = false,
+    remoteGui = nil,
+    remoteCalls = 0,
+}
+
+local shakeRemote = nil
+
+local function getShakeRemote()
+    if shakeRemote and shakeRemote.Parent then return shakeRemote end
+    shakeRemote = nil
+    local packages = ReplicatedStorage:FindFirstChild("packages")
+    local net = packages and packages:FindFirstChild("Net")
+    local remote = net and net:FindFirstChild("RE/LureShake/Shake")
+    if remote and remote:IsA("RemoteEvent") then
+        shakeRemote = remote
+        return remote
+    end
+    for _, d in ipairs(ReplicatedStorage:GetDescendants()) do
+        if d:IsA("RemoteEvent") and (d.Name == "RE/LureShake/Shake" or d.Name == "LureShake/Shake") then
+            shakeRemote = d
+            return d
+        end
+    end
+    return nil
+end
 
 -- Enter memicu binding LureShakeClick; klik memakai posisi tombol setelah UIScale-nya siap.
 local function shakeInput(mode, sg)
@@ -378,6 +408,32 @@ end
 local function doShake()
     local sg = shakeGui()
     if not sg then return false end
+
+    if shakeRuntime.remoteGui ~= sg then
+        shakeRuntime.remoteGui = sg
+        shakeRuntime.remoteCalls = 0
+        shakeRuntime.mode = nil
+        shakeRuntime.limitLogged = false
+    end
+
+    local remote = getShakeRemote()
+    if remote and shakeRuntime.remoteCalls < CFG.shakeRemoteLimit then
+        local ok, err = pcall(function() remote:FireServer() end)
+        if ok then
+            shakeRuntime.remoteCalls = shakeRuntime.remoteCalls + 1
+            if not shakeRuntime.remoteLogged then
+                shakeRuntime.remoteLogged = true
+                print("[fisch] shake remote dipanggil; menunggu UI reel/shake berubah")
+            end
+            return true
+        end
+        print("[fisch] remote shake error:", tostring(err))
+        shakeRemote = nil
+    elseif remote and not shakeRuntime.limitLogged then
+        shakeRuntime.limitLogged = true
+        print("[fisch] batas panggilan remote shake tercapai; beralih ke input UI")
+    end
+
     local attempted = {}
     if shakeRuntime.mode then
         attempted[shakeRuntime.mode] = true
@@ -389,8 +445,8 @@ local function doShake()
             if not STATE.enabled or not shakeGui() then return false end
             if tryShakeMode(mode, sg) then
                 shakeRuntime.mode = mode
-                if not shakeRuntime.modeLogged then
-                    shakeRuntime.modeLogged = true
+                if not shakeRuntime.inputLogged then
+                    shakeRuntime.inputLogged = true
                     print("[fisch] shake input terverifikasi via " .. (mode == "key" and "Enter (CAS)" or "klik tombol"))
                 end
                 return true
@@ -934,4 +990,4 @@ setToggleVisual(rowEquip, CFG.autoEquip)
 setToggleVisual(rowHuman, CFG.humanize)
 setToggleVisual(rowInstant, CFG.autoReel)
 setToggleVisual(rowAuto, false)
-print("[fisch] suite v4.3 dimuat (shake input terverifikasi, reel via UI normal) — F1 toggle, F2 sembunyikan GUI")
+print("[fisch] suite v4.4 dimuat (remote shake berulang + fallback input, reel via UI normal) — F1 toggle, F2 sembunyikan GUI")
