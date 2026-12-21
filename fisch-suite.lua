@@ -1,33 +1,45 @@
 --!nocheck
 -- language: Luau (Roblox executor script)
--- game: Fisch — satu script mandiri: auto-fish + GUI + discovery
--- executor: Delta (VIM untuk klik di tengah layar, fallback ke mouse1press)
+-- game: Fisch (PlaceVersion 5350 / 1.83.0) — suite auto-fish tervalidasi dump live v2
+-- executor: Delta (VIM untuk klik GUI & tahan reel, fallback mouse1press)
 -- jejak: tanpa hook, tanpa edit metatable, tanpa CoreGui; GUI di PlayerGui nama generik
+-- kalibrasi live:
+--   rod    = Tool tag 'RodTool' / nama '... Rod' di Backpack atau Character
+--   bobber = MeshPart tag 'BobberPart' (attr EquippedBobber=Stock)
+--   shake  = ScreenGui 'shakeui' -> safezone.default (ImageButton, title "SHAKE")
+--   reel   = ScreenGui 'reel' (attr reelstyle=default) -> bar.fish vs bar.playerbar
 -- pemakaian: khusus akun alt. F1 toggle auto-fish, F2 sembunyikan/tampilkan GUI.
 
-local Players           = game:GetService("Players")
-local UIS               = game:GetService("UserInputService")
-local TweenService      = game:GetService("TweenService")
-local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Players            = game:GetService("Players")
+local UIS                = game:GetService("UserInputService")
+local TweenService       = game:GetService("TweenService")
+local ReplicatedStorage  = game:GetService("ReplicatedStorage")
+local CollectionService  = game:GetService("CollectionService")
 
 local LP = Players.LocalPlayer
+local PG = LP:WaitForChild("PlayerGui")
 
 -- [1] KONFIGURASI -----------------------------------------------------
 local CFG = {
     discovery       = true,
 
-    preferVIM       = true,   -- klik lewat VirtualInputManager di tengah layar bila tersedia
+    preferVIM       = true,   -- klik & tahan lewat VirtualInputManager
     autoEquip       = true,   -- pilih rod dari tas otomatis
     humanize        = true,   -- jeda acak & sesekali meleset
 
     castHold        = { 0.42, 0.78 },
     castSettle      = { 0.85, 1.50 },
-    biteTimeout     = 40,
-    bitePoll        = { 0.10, 0.18 },
+    castConfirm     = 3.0,    -- tunggu tag BobberPart muncul setelah cast
+    biteTimeout     = 45,
+    bitePoll        = { 0.07, 0.12 },
 
-    reelTapHold     = { 0.05, 0.14 },
-    reelTapGap      = { 0.11, 0.24 },
-    reelMaxTime     = 25,
+    autoShake       = true,   -- klik tombol SHAKE selama menunggu gigitan
+    shakeGap        = { 0.28, 0.55 },
+    shakeSkipChance = 0.12,   -- sesekali lewatkan 1 kesempatan (manusiawi)
+
+    reelHoldMilli   = { 0.045, 0.085 }, -- periode update keputusan saat reel
+    reelDeadzone    = 6,                -- px toleransi posisi playerbar vs fish
+    reelMaxTime     = 32,
     missChance      = 0.05,
 
     idleEveryCycles = { 4, 9 },
@@ -36,10 +48,10 @@ local CFG = {
     breakSeconds    = { 2 * 60, 6 * 60 },
     maxFailures     = 6,
 
-    rodHints        = { "rod", "fishing" },
-    bobberHints     = { "bobber", "float", "bob" },
-    minigameHints   = { "minigame", "reel", "fishgame", "fishingminigame" },
-    biteTextHints   = { "!", "reel in", "bite" },
+    rodHints        = { "rod" },
+    bobberHints     = { "bobber" },
+    minigameHints   = { "reel", "minigame", "fishgame", "reelbar" },
+    biteTextHints   = { "click & hold", "tap & hold", "reel in" },
     remoteDumpLimit = 200,
 }
 
@@ -67,11 +79,16 @@ end
 local function jitT(t) return jit(t[1], t[2]) end
 
 local function nameMatches(name, hints)
-    local n = name:lower()
+    local n = tostring(name):lower()
     for _, h in ipairs(hints) do
         if n:find(h, 1, true) then return true end
     end
     return false
+end
+
+local function hasTag(inst, tag)
+    local ok, has = pcall(function() return CollectionService:HasTag(inst, tag) end)
+    return ok and has
 end
 
 local function getRoot()
@@ -116,6 +133,22 @@ local function mouseUp()
     if type(mouse1release) == "function" then mouse1release() end
 end
 
+-- klik kiri cepat di koordinat layar (untuk tombol SHAKE)
+local function clickAt(x, y)
+    if not (CFG.preferVIM and VIM) then return false end
+    local cam = workspace.CurrentCamera
+    if not cam then return false end
+    local vp = cam.ViewportSize
+    local cx = math.clamp(x, 1, vp.X - 1)
+    local cy = math.clamp(y, 1, vp.Y - 1)
+    local ok = pcall(function()
+        VIM:SendMouseButtonEvent(cx, cy, 0, true, game, 0)
+        task.wait(jit(0.035, 0.075))
+        VIM:SendMouseButtonEvent(cx, cy, 0, false, game, 0)
+    end)
+    return ok
+end
+
 -- [3] DISCOVERY & DUMP -----------------------------------------------
 local remotesDumped = false
 local function dumpRemotes()
@@ -135,8 +168,6 @@ local function dumpRemotes()
 end
 
 local function dumpUiVisible()
-    local pg = LP:FindFirstChild("PlayerGui")
-    if not pg then return end
     local lines = 0
     local function walk(root, depth)
         if depth > 3 or lines >= 120 then return end
@@ -151,7 +182,7 @@ local function dumpUiVisible()
             end
         end
     end
-    for _, sg in ipairs(pg:GetChildren()) do
+    for _, sg in ipairs(PG:GetChildren()) do
         if sg:IsA("ScreenGui") and sg.Enabled then
             print("[fisch] ScreenGui " .. sg.Name)
             walk(sg, 1)
@@ -159,86 +190,50 @@ local function dumpUiVisible()
     end
 end
 
--- [4] DETEKSI ---------------------------------------------------------
+-- [4] DETEKSI (terkalibrasi dari dump 1.83.0 / PlaceVersion 5350) -----
+local function rodEquipped(tool)
+    return tool ~= nil and (hasTag(tool, "RodTool") or nameMatches(tool.Name, CFG.rodHints))
+end
+
+local function reelRoot(sg)
+    if not (sg and sg:IsA("ScreenGui") and sg.Enabled) then return false end
+    if sg.Name == "reel" then return true end
+    local ok, style = pcall(function() return sg:GetAttribute("reelstyle") end)
+    if ok and style ~= nil then return true end
+    return false
+end
+
+local function reelGui()
+    for _, ch in ipairs(PG:GetChildren()) do
+        if reelRoot(ch) then return ch end
+    end
+    return nil
+end
+
 local learnedMinigame = nil
-local guiDumped = false
 
-local function visibleGuiSet()
-    local set, pg = {}, LP:FindFirstChild("PlayerGui")
-    if not pg then return set end
-    for _, d in ipairs(pg:GetDescendants()) do
-        if d:IsA("GuiObject") and d.Visible
-            and d.AbsoluteSize.X > 0 and d.AbsoluteSize.Y > 0 then
-            set[d] = true
-        end
+local function findMinigame()
+    local r = reelGui()
+    if r then
+        learnedMinigame = r
+        return r
     end
-    return set
-end
-
-local function dumpGuiTree(root, depth, maxDepth)
-    if depth > maxDepth then return end
-    for _, c in ipairs(root:GetChildren()) do
-        if c:IsA("GuiObject") then
-            print(string.format("%s%s '%s' size=%d,%d pos=%d,%d bg=%s",
-                string.rep("  ", depth), c.ClassName, c.Name,
-                math.floor(c.AbsoluteSize.X), math.floor(c.AbsoluteSize.Y),
-                math.floor(c.AbsolutePosition.X), math.floor(c.AbsolutePosition.Y),
-                tostring(c.BackgroundColor3)))
-            dumpGuiTree(c, depth + 1, maxDepth)
-        end
-    end
-end
-
-local function findMinigame(baseline)
-    local pg = LP:FindFirstChild("PlayerGui")
-    if not pg then learnedMinigame = nil; return nil end
-
-    if learnedMinigame and learnedMinigame.Parent and learnedMinigame.Visible
-        and learnedMinigame.AbsoluteSize.X > 0 then
+    if learnedMinigame and learnedMinigame.Parent and learnedMinigame.Enabled then
         return learnedMinigame
     end
     learnedMinigame = nil
-
-    for _, d in ipairs(pg:GetDescendants()) do
-        if d:IsA("GuiObject") and d.Visible
-            and d.AbsoluteSize.X > 4 and d.AbsoluteSize.Y > 4 then
-            if nameMatches(d.Name, CFG.minigameHints) then
-                learnedMinigame = d
-                print("[fisch] minigame terdeteksi (petunjuk):", d:GetFullName())
-                if CFG.discovery and not guiDumped then
-                    guiDumped = true
-                    dumpGuiTree(d, 1, 4)
-                end
-                return d
-            end
-        end
-    end
-
-    if baseline then
-        local best, bestArea = nil, 0
-        for _, d in ipairs(pg:GetDescendants()) do
-            if d:IsA("Frame") and d.Visible and not baseline[d] then
-                local area = d.AbsoluteSize.X * d.AbsoluteSize.Y
-                if area > 1200 and area > bestArea then best, bestArea = d, area end
-            end
-        end
-        if best then
-            learnedMinigame = best
-            print("[fisch] minigame terdeteksi (selisih):", best:GetFullName())
-            if CFG.discovery and not guiDumped then
-                guiDumped = true
-                dumpGuiTree(best, 1, 4)
-            end
-            return best
+    for _, ch in ipairs(PG:GetChildren()) do
+        if ch:IsA("ScreenGui") and ch.Enabled and nameMatches(ch.Name, CFG.minigameHints) then
+            learnedMinigame = ch
+            print("[fisch] minigame terdeteksi (petunjuk):", ch:GetFullName())
+            return ch
         end
     end
     return nil
 end
 
 local function bitePrompt()
-    local pg = LP:FindFirstChild("PlayerGui")
-    if not pg then return false end
-    for _, d in ipairs(pg:GetDescendants()) do
+    for _, d in ipairs(PG:GetDescendants()) do
         if (d:IsA("TextLabel") or d:IsA("TextButton")) and d.Visible
             and d.AbsoluteSize.X > 0 then
             local t = (d.Text or ""):lower()
@@ -250,17 +245,51 @@ local function bitePrompt()
     return false
 end
 
-local function findBobber()
+local function bobberPresent()
+    local ok, list = pcall(function() return CollectionService:GetTagged("BobberPart") end)
+    if not ok or type(list) ~= "table" then return false end
     local root = getRoot()
-    if not root then return nil end
-    for _, d in ipairs(workspace:GetChildren()) do
-        if d:IsA("BasePart") and nameMatches(d.Name, CFG.bobberHints) then
-            if (d.Position - root.Position).Magnitude < 220 then
-                return d
+    for _, d in ipairs(list) do
+        if d and d:IsA("BasePart") and d.Parent then
+            if root then
+                local okp, pos = pcall(function() return d.Position end)
+                if okp and (pos - root.Position).Magnitude < 260 then return true end
+            else
+                return true
             end
         end
     end
-    return nil
+    return false
+end
+
+-- cari tombol SHAKE yang sedang tampil (shakeui.safezone.default)
+local function findShakeButton()
+    local sg = PG:FindFirstChild("shakeui")
+    if not (sg and sg:IsA("ScreenGui") and sg.Enabled) then return nil end
+    local fallback
+    for _, d in ipairs(sg:GetDescendants()) do
+        if d:IsA("GuiButton") and d.Visible then
+            if d.Name == "default" then return d end
+            fallback = fallback or d
+        end
+    end
+    return fallback
+end
+
+-- posisi x tengah fish & playerbar di layar (untuk kendali reel)
+local function readReel(r)
+    if not r then return nil end
+    local bar = r:FindFirstChild("bar") or r:FindFirstChild("bar", true)
+    if not bar then return nil end
+    local fish = bar:FindFirstChild("fish") or bar:FindFirstChild("fish", true)
+    local pbar = bar:FindFirstChild("playerbar") or bar:FindFirstChild("playerbar", true)
+    if not (fish and pbar) then return nil end
+    local ok, fx, px = pcall(function()
+        return fish.AbsolutePosition.X + fish.AbsoluteSize.X * 0.5,
+               pbar.AbsolutePosition.X + pbar.AbsoluteSize.X * 0.5
+    end)
+    if not ok or type(fx) ~= "number" or type(px) ~= "number" then return nil end
+    return fx, px
 end
 
 -- [5] GUI -------------------------------------------------------------
@@ -279,12 +308,12 @@ local gui = new("ScreenGui", {
     DisplayOrder   = 50,
     Enabled        = true,
     ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
-}, LP:WaitForChild("PlayerGui"))
+}, PG)
 
 -- sembunyikan = lepas total dari PlayerGui (bukan cuma Enabled=false)
 local function setGuiVisible(v)
     if v then
-        if not gui.Parent then gui.Parent = LP:WaitForChild("PlayerGui") end
+        if not gui.Parent then gui.Parent = PG end
         gui.Enabled = true
     else
         gui.Parent = nil
@@ -390,7 +419,7 @@ local function makeRow(y, titleText, hintText)
     return { btn = btn, knob = knob }
 end
 
-local rowAuto  = makeRow(46,  "Auto-Fish",       "Cast & reel otomatis")
+local rowAuto  = makeRow(46,  "Auto-Fish",       "Cast, shake, reel otomatis")
 local rowEquip = makeRow(90,  "Auto-Equip Rod",  "Pilih rod dari tas")
 local rowHuman = makeRow(134, "Mode Manusiawi",  "Jeda acak & sesekali meleset")
 
@@ -467,7 +496,7 @@ new("TextLabel", {
     TextWrapped            = true,
     TextXAlignment         = Enum.TextXAlignment.Left,
     TextYAlignment         = Enum.TextYAlignment.Top,
-    Text                   = "F1 = toggle auto-fish · F2 = sembunyikan/tampilkan GUI\nKlik di tengah layar (VIM) atau arahkan kursor ke dunia 3D.\nDump Remote/UI untuk kalibrasi nama per-build.",
+    Text                   = "F1 = toggle auto-fish · F2 = sembunyikan/tampilkan GUI\nShake: klik shakeui.default · Reel: tahan saat fish di kanan playerbar.\nKalibrasi ulang via Dump Remote/UI tiap update.",
 }, main)
 
 -- drag window lewat header
@@ -528,17 +557,17 @@ rowHuman.btn.MouseButton1Click:Connect(function()
     print("[fisch] mode manusiawi", CFG.humanize and "AKTIF" or "MATI")
 end)
 
--- [6] AKSI -------------------------------------------------------------
+-- [6] AKSI ------------------------------------------------------------
 local function ensureRod()
     local char = LP.Character
     if not char then return false end
     local held = char:FindFirstChildOfClass("Tool")
-    if held and nameMatches(held.Name, CFG.rodHints) then return true end
-    if not CFG.autoEquip then return held ~= nil end
+    if rodEquipped(held) then return true end
+    if not CFG.autoEquip then return rodEquipped(held) end
     local pack = LP:FindFirstChildOfClass("Backpack")
     if pack then
         for _, tool in ipairs(pack:GetChildren()) do
-            if tool:IsA("Tool") and nameMatches(tool.Name, CFG.rodHints) then
+            if tool:IsA("Tool") and rodEquipped(tool) then
                 local hum = char:FindFirstChildOfClass("Humanoid")
                 if hum then hum:EquipTool(tool) end
                 task.wait(jit(0.18, 0.35))
@@ -546,26 +575,94 @@ local function ensureRod()
             end
         end
     end
-    return held ~= nil
+    return rodEquipped(char:FindFirstChildOfClass("Tool"))
 end
 
-local function reel(stillOpen)
+local function reel()
     local t0 = os.clock()
-    while STATE.enabled and (os.clock() - t0) < CFG.reelMaxTime do
-        if not stillOpen() then
-            task.wait(jit(0.10, 0.20))
-            if not stillOpen() then return "closed" end
-        end
-        if CFG.humanize and math.random() < CFG.missChance then
-            task.wait(jit(0.22, 0.55))
-        end
-        mouseDown()
-        task.wait(jitT(CFG.reelTapHold))
-        mouseUp()
-        task.wait(jitT(CFG.reelTapGap))
+    local held = false
+    local function setHold(on)
+        if on == held then return end
+        held = on
+        if on then mouseDown() else mouseUp() end
     end
+
+    -- kalibrasi arah: tahan sebentar, lihat playerbar bergerak ke kanan atau kiri.
+    -- default +1 (tahan = playerbar ke kanan) sesuai mekanik Fisch.
+    local sign = 1
+    do
+        task.wait(jit(0.25, 0.45))
+        local r0 = reelGui()
+        local fx0, px0 = readReel(r0)
+        if fx0 and px0 then
+            setHold(true)
+            task.wait(jit(0.20, 0.28))
+            local _, px1 = readReel(reelGui())
+            setHold(false)
+            if px1 and math.abs(px1 - px0) >= 2 then
+                sign = (px1 > px0) and 1 or -1
+            end
+            task.wait(jit(0.07, 0.14))
+        end
+    end
+
+    while STATE.enabled and (os.clock() - t0) < CFG.reelMaxTime do
+        local r = reelGui()
+        if not r then
+            task.wait(jit(0.07, 0.13))
+            if not reelGui() then
+                setHold(false)
+                return "closed"
+            end
+            r = reelGui()
+        end
+
+        local fx, px = readReel(r)
+        local want
+        if fx and px then
+            local delta = (fx - px) * sign
+            if math.abs(delta) <= CFG.reelDeadzone then
+                want = held -- tetap tahan: playerbar punya drift alami ke kiri
+            else
+                want = delta > 0
+            end
+        else
+            want = math.random() < 0.55
+        end
+
+        if CFG.humanize and math.random() < CFG.missChance then
+            want = not want
+            task.wait(jit(0.05, 0.14))
+        end
+
+        setHold(want)
+        task.wait(jitT(CFG.reelHoldMilli))
+    end
+
+    setHold(false)
     if not STATE.enabled then return "cancelled" end
     return "timeout"
+end
+
+local function tryShake(lastShakeAt, nextGap)
+    if not CFG.autoShake then return lastShakeAt, nextGap end
+    local now = os.clock()
+    if now - lastShakeAt < nextGap then return lastShakeAt, nextGap end
+    if CFG.humanize and math.random() < CFG.shakeSkipChance then
+        return now - nextGap + jit(0.09, 0.16), nextGap -- tunda sebentar, tidak reset penuh
+    end
+    local btn = findShakeButton()
+    if not btn then return lastShakeAt, nextGap end
+    local ok, pos, size = pcall(function() return btn.AbsolutePosition, btn.AbsoluteSize end)
+    if not ok or not pos then return lastShakeAt, nextGap end
+    local x, y
+    if size and size.X >= 2 and size.Y >= 2 then
+        x, y = pos.X + size.X * 0.5, pos.Y + size.Y * 0.5
+    else
+        x, y = pos.X, pos.Y -- default 0x0 berposisi di titik tengah tombol
+    end
+    clickAt(x, y)
+    return now, jitT(CFG.shakeGap)
 end
 
 local function runCycle()
@@ -573,38 +670,34 @@ local function runCycle()
     if not ensureRod() then return "fail" end
 
     setStatus("Memancing...")
-    local baseline = visibleGuiSet()
-
     mouseDown()
     task.wait(jitT(CFG.castHold))
     mouseUp()
     task.wait(jitT(CFG.castSettle))
 
-    local bobber = findBobber()
-    local bobberRef = bobber and bobber.Position
+    -- pastikan cast berhasil: tag BobberPart muncul di sekitar karakter
+    local castWait = os.clock()
+    while STATE.enabled and not bobberPresent() and (os.clock() - castWait) < CFG.castConfirm do
+        task.wait(jit(0.08, 0.14))
+    end
+    if not STATE.enabled then return "fail" end
+    if not bobberPresent() then return "fail" end
 
     setStatus("Menunggu gigitan...")
     local started, bitten = os.clock(), false
+    local lastShakeAt, nextShakeGap = 0, 0
     while STATE.enabled and (os.clock() - started) < CFG.biteTimeout do
-        if findMinigame(baseline) or bitePrompt() then
+        if findMinigame() or bitePrompt() then
             bitten = true
             break
         end
-        local b = findBobber()
-        if b and bobberRef and (b.Position - bobberRef).Magnitude > 1.5 then
-            bitten = true
-            break
-        end
+        lastShakeAt, nextShakeGap = tryShake(lastShakeAt, nextShakeGap)
         task.wait(jitT(CFG.bitePoll))
     end
     if not bitten or not STATE.enabled then return "fail" end
 
     setStatus("Melepas kail...")
-    local function stillOpen()
-        return findMinigame(baseline) ~= nil or bitePrompt()
-    end
-
-    local res = reel(stillOpen)
+    local res = reel()
     if res == "closed" then
         setStatus("Tangkapan masuk")
         return "done"
@@ -612,7 +705,7 @@ local function runCycle()
     return "fail"
 end
 
--- [7] SESI -------------------------------------------------------------
+-- [7] SESI -----------------------------------------------------------
 local function runSession()
     STATE.sessionStart  = os.clock()
     STATE.sessionActive = true
@@ -655,7 +748,7 @@ local function runSession()
     print(("[fisch] sesi selesai — tangkapan=%d"):format(STATE.catches))
 end
 
--- [8] EVENT & RUNNER ---------------------------------------------------
+-- [8] EVENT & RUNNER -------------------------------------------------
 UIS.InputBegan:Connect(function(input, processed)
     if processed then return end
     if input.KeyCode == Enum.KeyCode.F1 then
@@ -703,4 +796,4 @@ end)
 setToggleVisual(rowEquip, CFG.autoEquip)
 setToggleVisual(rowHuman, CFG.humanize)
 setToggleVisual(rowAuto, false)
-print("[fisch] dimuat — F1 toggle, F2 sembunyikan GUI")
+print("[fisch] suite v3 dimuat (kalibrasi dump v2: shakeui + reel) — F1 toggle, F2 sembunyikan GUI")
