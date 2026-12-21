@@ -1,18 +1,14 @@
 --!nocheck
 -- language: Luau (Roblox executor script)
--- game: Fisch (live 1.83.0 / PlaceVersion 5350) — suite auto-fish v4.2
+-- game: Fisch — suite auto-fish v4.3
 -- executor: Delta (VIM key + klik koordinat; fallback mouse1press)
 -- jejak: tanpa hook / metatable / UI inti; GUI di PlayerGui nama generik
 -- kalibrasi live dump v2 + source client Fisch v608:
 --   rod    = Tool tag 'RodTool' / nama '... Rod' di Backpack atau Character
 --   bobber = MeshPart tag 'BobberPart' (attr EquippedBobber=Stock)
---   shake  = ScreenGui 'shakeui' -> safezone.<ButtonName> (ImageButton 'default', pindah posisi tiap klik)
---            utama: Enter (CAS LureShakeClick) / klik tombol -> game jalankan onShake lokal
---            (animasi pindah + ripple + remote RE/LureShake/Shake). fallback: remote langsung.
---            jeda >= 0.28s supaya tidak kena cooldown game 0.25/ShakeScale.
---   reel   = ScreenGui 'reel' (attr reelstyle=default) -> bar.fish vs bar.playerbar
---            selesai instan: RemoteEvent packages.Net['RE/Reel/Finish'] {e=100,p=true,l={},d={SlashCount=0}}
---            verifikasi 2 tahap (retry sekali) sebelum fallback auto-reel.
+--   shake  = ScreenGui 'shakeui' -> safezone.default; Enter/klik UI, verifikasi ripple/gerak tombol.
+--            tidak menganggap FireServer sukses sebagai tanda shake diterima.
+--   reel   = ScreenGui 'reel' -> bar.fish vs bar.playerbar; kontrol lewat input minigame normal.
 -- pemakaian: khusus akun alt. F1 toggle auto-fish, F2 sembunyikan/tampilkan GUI.
 
 local Players            = game:GetService("Players")
@@ -40,16 +36,13 @@ local CFG = {
     bitePoll        = { 0.05, 0.09 },
 
     autoShake       = true,   -- shake otomatis selama menunggu gigitan
-    shakeViaRemote  = true,   -- izinkan fallback remote RE/LureShake/Shake jika input lokal bisu
     shakeKey        = Enum.KeyCode.Return, -- ContextActionService LureShakeClick (Enter)
     shakeGap        = { 0.28, 0.34 },      -- harus > cooldown game 0.25/ShakeScale
     shakeSkipChance = 0.12,                -- sesekali lewatkan 1 kesempatan (manusiawi)
 
-    instantReel     = true,             -- selesaikan reel instan via remote RE/Reel/Finish
-    instantDelay    = { 0.30, 0.60 },   -- jeda setelah reel muncul sebelum remote
-    instantVerify   = { 1.6, 2.2 },     -- batas cek konfirmasi per percobaan (poll tiap 0.05s)
+    autoReel        = true,             -- kontrol reel lewat input UI normal
 
-    reelHoldMilli   = { 0.045, 0.085 }, -- periode update keputusan saat reel fallback
+    reelHoldMilli   = { 0.045, 0.085 }, -- periode update keputusan saat auto-reel
     reelDeadzone    = 6,                -- px toleransi posisi playerbar vs fish
     reelMaxTime     = 32,
     missChance      = 0.05,
@@ -331,33 +324,9 @@ local function rippleSet(zone)
     return set
 end
 
-local shakeRuntime = { mode = nil, warned = false }
+local shakeRuntime = { mode = nil, warned = false, modeLogged = false }
 
--- remote asli yang dipanggil onShake() game: Net:RemoteEvent("LureShake/Shake"):FireServer()
--- (tanpa argumen, sama persis dengan klik tombol SHAKE; server yang memutuskan timer habis)
-local shakeRemote = nil
-
-local function getShakeRemote()
-    if shakeRemote and shakeRemote.Parent then return shakeRemote end
-    shakeRemote = nil
-    local packages = ReplicatedStorage:FindFirstChild("packages")
-    local net = packages and packages:FindFirstChild("Net")
-    local r = net and net:FindFirstChild("RE/LureShake/Shake")
-    if r and r:IsA("RemoteEvent") then
-        shakeRemote = r
-        return r
-    end
-    for _, d in ipairs(ReplicatedStorage:GetDescendants()) do
-        if d:IsA("RemoteEvent") and (d.Name == "RE/LureShake/Shake" or d.Name == "LureShake/Shake") then
-            shakeRemote = d
-            return d
-        end
-    end
-    return nil
-end
-
--- mode 'key' / 'click' memicu onShake() lokal game (animasi tombol + ripple + remote ikut terkirim)
--- mode 'remote' hanya FireServer untuk server, tanpa efek visual lokal
+-- Enter memicu binding LureShakeClick; klik memakai posisi tombol setelah UIScale-nya siap.
 local function shakeInput(mode, sg)
     if mode == "key" then
         if not (CFG.preferVIM and VIM) then return false end
@@ -366,14 +335,19 @@ local function shakeInput(mode, sg)
         sendKey(CFG.shakeKey, false)
         return ok
     elseif mode == "click" then
-        local cx, cy = buttonCenter(findShakeButton(sg))
+        local btn = findShakeButton(sg)
+        if not btn then return false end
+        local readyAt = os.clock() + 0.45
+        while btn.Parent and os.clock() < readyAt do
+            local size = btn.AbsoluteSize
+            if size.X > 4 and size.Y > 4 then break end
+            task.wait(0.025)
+        end
+        local size = btn.AbsoluteSize
+        if size.X <= 4 or size.Y <= 4 then return false end
+        local cx, cy = buttonCenter(btn)
         if not cx then return false end
         return clickAt(cx, cy)
-    elseif mode == "remote" then
-        if not CFG.shakeViaRemote then return false end
-        local sr = getShakeRemote()
-        if not sr then return false end
-        return pcall(function() sr:FireServer() end)
     end
     return false
 end
@@ -384,7 +358,6 @@ local function tryShakeMode(mode, sg)
     local beforeX, beforeY = buttonCenter(btn)
     local beforeRipples = rippleSet(zone)
     if not shakeInput(mode, sg) then return false end
-    if mode == "remote" then return true end
 
     local t0 = os.clock()
     repeat
@@ -405,28 +378,33 @@ end
 local function doShake()
     local sg = shakeGui()
     if not sg then return false end
+    local attempted = {}
     if shakeRuntime.mode then
-        if shakeInput(shakeRuntime.mode, sg) then return true end
+        attempted[shakeRuntime.mode] = true
+        if tryShakeMode(shakeRuntime.mode, sg) then return true end
         shakeRuntime.mode = nil
     end
-    for _, mode in ipairs({ "key", "click", "remote" }) do
-        if not STATE.enabled or not shakeGui() then return false end
-        if tryShakeMode(mode, sg) then
-            shakeRuntime.mode = mode
-            local label = mode == "remote" and "remote RE/LureShake/Shake"
-                or mode == "key" and "Enter (CAS)" or "klik tombol"
-            print("[fisch] shake via " .. label)
-            return true
+    for _, mode in ipairs({ "key", "click" }) do
+        if not attempted[mode] then
+            if not STATE.enabled or not shakeGui() then return false end
+            if tryShakeMode(mode, sg) then
+                shakeRuntime.mode = mode
+                if not shakeRuntime.modeLogged then
+                    shakeRuntime.modeLogged = true
+                    print("[fisch] shake input terverifikasi via " .. (mode == "key" and "Enter (CAS)" or "klik tombol"))
+                end
+                return true
+            end
         end
     end
     if not shakeRuntime.warned then
         shakeRuntime.warned = true
-        print("[fisch] shake gagal — tombol & remote tidak merespons")
+        print("[fisch] shake belum terverifikasi — Enter/klik tidak menggerakkan tombol")
     end
     return false
 end
 
--- posisi x tengah fish & playerbar di layar (untuk kendali reel fallback)
+-- posisi x tengah fish & playerbar di layar untuk mengendalikan minigame normal.
 local function readReel(r)
     if not r then return nil end
     local bar = r:FindFirstChild("bar") or r:FindFirstChild("bar", true)
@@ -440,65 +418,6 @@ local function readReel(r)
     end)
     if not ok or type(fx) ~= "number" or type(px) ~= "number" then return nil end
     return fx, px
-end
-
--- [5] INSTANT PULL (RE/Reel/Finish) ------------------------------------
-local reelFinishRemote = nil
-
-local function getReelFinishRemote()
-    if reelFinishRemote and reelFinishRemote.Parent then return reelFinishRemote end
-    reelFinishRemote = nil
-    local packages = ReplicatedStorage:FindFirstChild("packages")
-    local net = packages and packages:FindFirstChild("Net")
-    if net then
-        local r = net:FindFirstChild("RE/Reel/Finish")
-        if r and r:IsA("RemoteEvent") then
-            reelFinishRemote = r
-            return r
-        end
-    end
-    for _, d in ipairs(ReplicatedStorage:GetDescendants()) do
-        if d:IsA("RemoteEvent") and d.Name == "RE/Reel/Finish" then
-            reelFinishRemote = d
-            return d
-        end
-    end
-    return nil
-end
-
-local function finishReelRemote(remote)
-    remote = remote or getReelFinishRemote()
-    if not remote then return false end
-    return pcall(function()
-        remote:FireServer({
-            e = 100,
-            p = true,
-            l = {},
-            d = { SlashCount = 0 },
-        })
-    end)
-end
-
-local function closeReelGui()
-    for _, ch in ipairs(PG:GetChildren()) do
-        if ch:IsA("ScreenGui") and (ch.Name == "reel" or reelRoot(ch)) then
-            pcall(function() ch:Destroy() end)
-        end
-    end
-end
-
--- tiru cleanup EndMinigame client kalau GUI reel ditutup paksa
-local function restoreReelHud()
-    local hud = PG:FindFirstChild("hud")
-    if hud and hud:IsA("ScreenGui") then
-        hud.Enabled = true
-        local inset = hud:FindFirstChild("deviceinset")
-        if inset then pcall(function() inset.Enabled = true end) end
-    end
-    local backpack = PG:FindFirstChild("backpack")
-    if backpack and backpack:IsA("ScreenGui") then backpack.Enabled = true end
-    local char = LP.Character
-    if char then pcall(function() char:SetAttribute("ReelActive", nil) end) end
 end
 
 -- [6] GUI -------------------------------------------------------------
@@ -631,7 +550,7 @@ end
 local rowAuto    = makeRow(46,  "Auto-Fish",      "Cast, shake, reel otomatis")
 local rowEquip   = makeRow(90,  "Auto-Equip Rod", "Pilih rod dari tas")
 local rowHuman   = makeRow(134, "Mode Manusiawi", "Jeda acak & sesekali meleset")
-local rowInstant = makeRow(178, "Instant Pull",   "Reel/Finish remote (alt)")
+local rowInstant = makeRow(178, "Auto-Reel",      "Kontrol minigame via input UI")
 
 local function makeButton(x, w, text, onClick)
     local b = new("TextButton", {
@@ -680,7 +599,7 @@ local statsLabel = new("TextLabel", {
     TextSize               = 12,
     TextColor3             = TEXT,
     TextXAlignment         = Enum.TextXAlignment.Left,
-    Text                   = "Tangkapan: 0",
+    Text                   = "Reel selesai: 0",
 }, main)
 
 local sessionLabel = new("TextLabel", {
@@ -706,7 +625,7 @@ new("TextLabel", {
     TextWrapped            = true,
     TextXAlignment         = Enum.TextXAlignment.Left,
     TextYAlignment         = Enum.TextYAlignment.Top,
-    Text                   = "F1 = toggle auto-fish · F2 = sembunyikan/tampilkan GUI\nShake: Enter/klik tombol (animasi game) → fallback remote RE/LureShake/Shake.\nInstant Pull: remote RE/Reel/Finish + retry (alt only).",
+    Text                   = "F1 = toggle auto-fish · F2 = sembunyikan/tampilkan GUI\nShake: Enter/klik tombol; sukses dicatat setelah ripple/gerak terdeteksi.\nAuto-Reel: input minigame normal; tanpa remote finish langsung.",
 }, main)
 
 -- drag window lewat header
@@ -737,7 +656,7 @@ local function setToggleVisual(handle, on)
         { Position = goal }):Play()
 end
 local function setStatus(text) statusLabel.Text = "Status: " .. text end
-local function setCatches(n) statsLabel.Text = ("Tangkapan: %d"):format(n) end
+local function setCatches(n) statsLabel.Text = ("Reel selesai: %d"):format(n) end
 
 local function setAuto(on)
     STATE.enabled = on
@@ -767,9 +686,9 @@ rowHuman.btn.MouseButton1Click:Connect(function()
     print("[fisch] mode manusiawi", CFG.humanize and "AKTIF" or "MATI")
 end)
 rowInstant.btn.MouseButton1Click:Connect(function()
-    CFG.instantReel = not CFG.instantReel
-    setToggleVisual(rowInstant, CFG.instantReel)
-    print("[fisch] instant pull", CFG.instantReel and "AKTIF" or "MATI")
+    CFG.autoReel = not CFG.autoReel
+    setToggleVisual(rowInstant, CFG.autoReel)
+    print("[fisch] auto-reel", CFG.autoReel and "AKTIF" or "MATI")
 end)
 
 -- [7] AKSI ------------------------------------------------------------
@@ -793,7 +712,7 @@ local function ensureRod()
     return rodEquipped(char:FindFirstChildOfClass("Tool"))
 end
 
--- fallback auto-reel (kalau Instant Pull mati / server belum konfirmasi)
+-- auto-reel lewat input minigame normal; tidak mengirim payload finish buatan.
 local function reel()
     local t0 = os.clock()
     local held = false
@@ -890,65 +809,34 @@ local function runCycle()
                 nextShakeAt = now + jit(0.07, 0.14)
             else
                 local t0 = now
-                local okShake = doShake()
-                if okShake then
-                    nextShakeAt = math.max(os.clock(), t0 + jitT(CFG.shakeGap))
-                else
-                    nextShakeAt = math.max(os.clock(), t0 + jit(0.08, 0.14))
-                end
+                doShake()
+                nextShakeAt = math.max(os.clock(), t0 + jitT(CFG.shakeGap))
             end
         end
         task.wait(jitT(CFG.bitePoll))
     end
     if not bitten or not STATE.enabled then return "fail" end
 
-    setStatus("Melepas kail...")
-    if CFG.instantReel then
-        local r = findMinigame()
-        local waitStart = os.clock()
-        while STATE.enabled and not r and (os.clock() - waitStart) < 2.0 do
-            task.wait(0.05)
-            r = findMinigame()
+    if CFG.autoReel then
+        setStatus("Auto-reel via input...")
+        local res = reel()
+        if res == "closed" then
+            setStatus("Minigame selesai")
+            return "done"
         end
-        local remote = r and getReelFinishRemote() or nil
-        if r and remote and STATE.enabled then
-            setStatus("Menarik instan...")
-            task.wait(jitT(CFG.instantDelay))
-            if not STATE.enabled then return "fail" end
-            local confirmed, usedAttempt = false, 0
-            for attempt = 1, 2 do
-                if not finishReelRemote(remote) then break end
-                usedAttempt = attempt
-                local deadline = os.clock() + jitT(CFG.instantVerify)
-                while STATE.enabled and os.clock() < deadline do
-                    if not reelGui() or not bobberPresent() then confirmed = true break end
-                    task.wait(0.05)
-                end
-                if confirmed or not STATE.enabled then break end
-                if attempt == 1 then
-                    task.wait(jit(0.12, 0.22))
-                end
-            end
-            if confirmed then
-                if usedAttempt > 1 then
-                    print("[fisch] instant berhasil di percobaan ke-" .. usedAttempt)
-                end
-                closeReelGui()
-                restoreReelHud()
-                setStatus("Tangkapan masuk")
-                return "done"
-            end
-            if not STATE.enabled then return "fail" end
-            print(("[fisch] instant belum terkonfirmasi (gui=%s bobber=%s) — lanjut auto-reel"):format(
-                reelGui() and "ada" or "hilang", bobberPresent() and "ada" or "hilang"))
+        if res ~= "cancelled" then
+            print("[fisch] auto-reel tidak menutup minigame (hasil=" .. tostring(res) .. ")")
         end
+        return "fail"
     end
 
-    setStatus("Melepas kail...")
-    local res = reel()
-    if res == "closed" then
-        restoreReelHud()
-        setStatus("Tangkapan masuk")
+    setStatus("Menunggu reel manual...")
+    local waitStart = os.clock()
+    while STATE.enabled and reelGui() and (os.clock() - waitStart) < CFG.reelMaxTime do
+        task.wait(0.1)
+    end
+    if not reelGui() then
+        setStatus("Minigame selesai")
         return "done"
     end
     return "fail"
@@ -994,7 +882,7 @@ local function runSession()
     end
 
     STATE.sessionActive = false
-    print(("[fisch] sesi selesai — tangkapan=%d"):format(STATE.catches))
+    print(("[fisch] sesi selesai — reel selesai=%d"):format(STATE.catches))
 end
 
 -- [9] EVENT & RUNNER -------------------------------------------------
@@ -1044,6 +932,6 @@ end)
 
 setToggleVisual(rowEquip, CFG.autoEquip)
 setToggleVisual(rowHuman, CFG.humanize)
-setToggleVisual(rowInstant, CFG.instantReel)
+setToggleVisual(rowInstant, CFG.autoReel)
 setToggleVisual(rowAuto, false)
-print("[fisch] suite v4.2 dimuat (shake Enter/klik → fallback remote, instant reel RE/Reel/Finish + retry) — F1 toggle, F2 sembunyikan GUI")
+print("[fisch] suite v4.3 dimuat (shake input terverifikasi, reel via UI normal) — F1 toggle, F2 sembunyikan GUI")
