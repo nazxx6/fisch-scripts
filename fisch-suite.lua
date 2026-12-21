@@ -1,13 +1,16 @@
 --!nocheck
 -- language: Luau (Roblox executor script)
--- game: Fisch (PlaceVersion 5350 / 1.83.0) — suite auto-fish tervalidasi dump live v2
--- executor: Delta (VIM untuk klik GUI & tahan reel, fallback mouse1press)
+-- game: Fisch (live 1.83.0 / PlaceVersion 5350) — suite auto-fish v4
+-- executor: Delta (VIM key + klik koordinat; fallback mouse1press)
 -- jejak: tanpa hook, tanpa edit metatable, tanpa CoreGui; GUI di PlayerGui nama generik
--- kalibrasi live:
+-- kalibrasi live dump v2 + source client Fisch v608:
 --   rod    = Tool tag 'RodTool' / nama '... Rod' di Backpack atau Character
 --   bobber = MeshPart tag 'BobberPart' (attr EquippedBobber=Stock)
---   shake  = ScreenGui 'shakeui' -> safezone.default (ImageButton, title "SHAKE")
+--   shake  = ScreenGui 'shakeui' -> safezone.<ButtonName> (ImageButton 'default', pindah posisi tiap klik)
+--            auto-shake utama: FireServer packages.Net['RE/LureShake/Shake'] (identik klik game).
+--            fallback: Enter (CAS) / klik tombol + GuiService:GetGuiInset().
 --   reel   = ScreenGui 'reel' (attr reelstyle=default) -> bar.fish vs bar.playerbar
+--            selesai instan: RemoteEvent packages.Net['RE/Reel/Finish'] {e=100,p=true,l={},d={SlashCount=0}}
 -- pemakaian: khusus akun alt. F1 toggle auto-fish, F2 sembunyikan/tampilkan GUI.
 
 local Players            = game:GetService("Players")
@@ -15,6 +18,7 @@ local UIS                = game:GetService("UserInputService")
 local TweenService       = game:GetService("TweenService")
 local ReplicatedStorage  = game:GetService("ReplicatedStorage")
 local CollectionService  = game:GetService("CollectionService")
+local GuiService         = game:GetService("GuiService")
 
 local LP = Players.LocalPlayer
 local PG = LP:WaitForChild("PlayerGui")
@@ -23,7 +27,7 @@ local PG = LP:WaitForChild("PlayerGui")
 local CFG = {
     discovery       = true,
 
-    preferVIM       = true,   -- klik & tahan lewat VirtualInputManager
+    preferVIM       = true,   -- input lewat VirtualInputManager
     autoEquip       = true,   -- pilih rod dari tas otomatis
     humanize        = true,   -- jeda acak & sesekali meleset
 
@@ -31,13 +35,19 @@ local CFG = {
     castSettle      = { 0.85, 1.50 },
     castConfirm     = 3.0,    -- tunggu tag BobberPart muncul setelah cast
     biteTimeout     = 45,
-    bitePoll        = { 0.07, 0.12 },
+    bitePoll        = { 0.05, 0.09 },
 
-    autoShake       = true,   -- klik tombol SHAKE selama menunggu gigitan
-    shakeGap        = { 0.28, 0.55 },
-    shakeSkipChance = 0.12,   -- sesekali lewatkan 1 kesempatan (manusiawi)
+    autoShake       = true,   -- shake otomatis selama menunggu gigitan
+    shakeViaRemote  = true,   -- utama: FireServer RE/LureShake/Shake (identik dgn klik game)
+    shakeKey        = Enum.KeyCode.Return, -- fallback: ContextActionService LureShakeClick (Enter)
+    shakeGap        = { 0.20, 0.28 },      -- jeda target (efektif ~0.3s, cooldown game 0.25s)
+    shakeSkipChance = 0.12,                -- sesekali lewatkan 1 kesempatan (manusiawi)
 
-    reelHoldMilli   = { 0.045, 0.085 }, -- periode update keputusan saat reel
+    instantReel     = true,             -- selesaikan reel instan via remote RE/Reel/Finish
+    instantDelay    = { 0.35, 0.70 },   -- jeda setelah reel muncul sebelum remote
+    instantVerify   = { 1.0, 1.6 },    -- batas waktu cek konfirmasi (dipoll tiap 0.05s)
+
+    reelHoldMilli   = { 0.045, 0.085 }, -- periode update keputusan saat reel fallback
     reelDeadzone    = 6,                -- px toleransi posisi playerbar vs fish
     reelMaxTime     = 32,
     missChance      = 0.05,
@@ -133,20 +143,35 @@ local function mouseUp()
     if type(mouse1release) == "function" then mouse1release() end
 end
 
--- klik kiri cepat di koordinat layar (untuk tombol SHAKE)
+-- offset topbar: VIM pakai koordinat window, AbsolutePosition pakai koordinat GUI
+local function guiInset()
+    local ok, inset = pcall(function() return GuiService:GetGuiInset() end)
+    if ok and typeof(inset) == "Vector2" then return inset.X, inset.Y end
+    return 0, 0
+end
+
+-- klik kiri cepat di koordinat GUI (untuk fallback tombol SHAKE)
 local function clickAt(x, y)
     if not (CFG.preferVIM and VIM) then return false end
     local cam = workspace.CurrentCamera
     if not cam then return false end
     local vp = cam.ViewportSize
-    local cx = math.clamp(x, 1, vp.X - 1)
-    local cy = math.clamp(y, 1, vp.Y - 1)
+    local ix, iy = guiInset()
+    local cx = math.clamp(x + ix, 1, vp.X - 1)
+    local cy = math.clamp(y + iy, 1, vp.Y - 1)
     local ok = pcall(function()
         VIM:SendMouseButtonEvent(cx, cy, 0, true, game, 0)
         task.wait(jit(0.035, 0.075))
         VIM:SendMouseButtonEvent(cx, cy, 0, false, game, 0)
     end)
     return ok
+end
+
+local function sendKey(keyCode, isDown)
+    if not VIM then return false end
+    return pcall(function()
+        VIM:SendKeyEvent(isDown, keyCode, false, game)
+    end)
 end
 
 -- [3] DISCOVERY & DUMP -----------------------------------------------
@@ -190,7 +215,7 @@ local function dumpUiVisible()
     end
 end
 
--- [4] DETEKSI (terkalibrasi dari dump 1.83.0 / PlaceVersion 5350) -----
+-- [4] DETEKSI (live 1.83.0 / PlaceVersion 5350) -----------------------
 local function rodEquipped(tool)
     return tool ~= nil and (hasTag(tool, "RodTool") or nameMatches(tool.Name, CFG.rodHints))
 end
@@ -262,12 +287,21 @@ local function bobberPresent()
     return false
 end
 
--- cari tombol SHAKE yang sedang tampil (shakeui.safezone.default)
-local function findShakeButton()
+-- SHAKE: tombol = GuiButton di shakeui.safezone (ImageButton 'default' / ButtonName lain).
+-- Tombol pindah posisi tiap shake; ripple hanya efek. Utamakan tombol Enter (CAS), fallback klik.
+local function shakeGui()
     local sg = PG:FindFirstChild("shakeui")
-    if not (sg and sg:IsA("ScreenGui") and sg.Enabled) then return nil end
+    if sg and sg:IsA("ScreenGui") and sg.Enabled then return sg end
+    return nil
+end
+
+local function findShakeButton(sg)
+    sg = sg or shakeGui()
+    if not sg then return nil end
+    local zone = sg:FindFirstChild("safezone")
+    local root = zone or sg
     local fallback
-    for _, d in ipairs(sg:GetDescendants()) do
+    for _, d in ipairs(root:GetDescendants()) do
         if d:IsA("GuiButton") and d.Visible then
             if d.Name == "default" then return d end
             fallback = fallback or d
@@ -276,7 +310,102 @@ local function findShakeButton()
     return fallback
 end
 
--- posisi x tengah fish & playerbar di layar (untuk kendali reel)
+local function buttonCenter(btn)
+    if not (btn and btn.Parent) then return nil end
+    local ok, pos, size = pcall(function() return btn.AbsolutePosition, btn.AbsoluteSize end)
+    if not ok or not pos then return nil end
+    if size and size.X >= 2 and size.Y >= 2 then
+        return pos.X + size.X * 0.5, pos.Y + size.Y * 0.5
+    end
+    return pos.X, pos.Y -- scale 0: pos = titik anchor (tengah tombol)
+end
+
+local function rippleSet(zone)
+    local set = {}
+    if not zone then return set end
+    for _, c in ipairs(zone:GetChildren()) do
+        if c.Name == "ripple" then set[c] = true end
+    end
+    return set
+end
+
+local shakeRuntime = { prefer = "key", warned = false }
+
+-- remote asli yang dipanggil onShake() game: Net:RemoteEvent("LureShake/Shake"):FireServer()
+-- (tanpa argumen, sama persis dengan klik tombol SHAKE; server yang memutuskan timer habis)
+local shakeRemote = nil
+
+local function getShakeRemote()
+    if shakeRemote and shakeRemote.Parent then return shakeRemote end
+    shakeRemote = nil
+    local packages = ReplicatedStorage:FindFirstChild("packages")
+    local net = packages and packages:FindFirstChild("Net")
+    local r = net and net:FindFirstChild("RE/LureShake/Shake")
+    if r and r:IsA("RemoteEvent") then
+        shakeRemote = r
+        return r
+    end
+    for _, d in ipairs(ReplicatedStorage:GetDescendants()) do
+        if d:IsA("RemoteEvent") and (d.Name == "RE/LureShake/Shake" or d.Name == "LureShake/Shake") then
+            shakeRemote = d
+            return d
+        end
+    end
+    return nil
+end
+
+local function shakeAction(mode, btn)
+    if mode == "key" then
+        if not (CFG.preferVIM and VIM) then return false end
+        local ok = sendKey(CFG.shakeKey, true)
+        task.wait(jit(0.025, 0.055))
+        sendKey(CFG.shakeKey, false)
+        return ok
+    end
+    local cx, cy = buttonCenter(btn)
+    if not cx then return false end
+    return clickAt(cx, cy)
+end
+
+local function doShake()
+    local sg = shakeGui()
+    if not sg then return false end
+    local btn = findShakeButton(sg)
+    if not btn then return false end
+    local zone = sg:FindFirstChild("safezone") or sg
+    local beforeX, beforeY = buttonCenter(btn)
+    local beforeRipples = rippleSet(zone)
+    local order = shakeRuntime.prefer == "click" and { "click", "key" } or { "key", "click" }
+
+    for _, mode in ipairs(order) do
+        if not STATE.enabled then return false end
+        if not btn.Parent then return true end
+        shakeAction(mode, btn)
+        task.wait(jit(0.10, 0.15))
+
+        local nowRipples = rippleSet(zone)
+        local newRipple = false
+        for r in pairs(nowRipples) do
+            if not beforeRipples[r] then newRipple = true break end
+        end
+        local cX, cY = buttonCenter(btn)
+        local moved = beforeX and cX
+            and (math.abs(cX - beforeX) > 3 or math.abs(cY - beforeY) > 3)
+
+        if newRipple or moved or not btn.Parent then
+            shakeRuntime.prefer = mode
+            return true
+        end
+    end
+
+    if not shakeRuntime.warned then
+        shakeRuntime.warned = true
+        print("[fisch] shake belum terdeteksi — input VIM tidak sampai ke tombol")
+    end
+    return false
+end
+
+-- posisi x tengah fish & playerbar di layar (untuk kendali reel fallback)
 local function readReel(r)
     if not r then return nil end
     local bar = r:FindFirstChild("bar") or r:FindFirstChild("bar", true)
@@ -292,7 +421,66 @@ local function readReel(r)
     return fx, px
 end
 
--- [5] GUI -------------------------------------------------------------
+-- [5] INSTANT PULL (RE/Reel/Finish) ------------------------------------
+local reelFinishRemote = nil
+
+local function getReelFinishRemote()
+    if reelFinishRemote and reelFinishRemote.Parent then return reelFinishRemote end
+    reelFinishRemote = nil
+    local packages = ReplicatedStorage:FindFirstChild("packages")
+    local net = packages and packages:FindFirstChild("Net")
+    if net then
+        local r = net:FindFirstChild("RE/Reel/Finish")
+        if r and r:IsA("RemoteEvent") then
+            reelFinishRemote = r
+            return r
+        end
+    end
+    for _, d in ipairs(ReplicatedStorage:GetDescendants()) do
+        if d:IsA("RemoteEvent") and d.Name == "RE/Reel/Finish" then
+            reelFinishRemote = d
+            return d
+        end
+    end
+    return nil
+end
+
+local function finishReelRemote(remote)
+    remote = remote or getReelFinishRemote()
+    if not remote then return false end
+    return pcall(function()
+        remote:FireServer({
+            e = 100,
+            p = true,
+            l = {},
+            d = { SlashCount = 0 },
+        })
+    end)
+end
+
+local function closeReelGui()
+    for _, ch in ipairs(PG:GetChildren()) do
+        if ch:IsA("ScreenGui") and (ch.Name == "reel" or reelRoot(ch)) then
+            pcall(function() ch:Destroy() end)
+        end
+    end
+end
+
+-- tiru cleanup EndMinigame client kalau GUI reel ditutup paksa
+local function restoreReelHud()
+    local hud = PG:FindFirstChild("hud")
+    if hud and hud:IsA("ScreenGui") then
+        hud.Enabled = true
+        local inset = hud:FindFirstChild("deviceinset")
+        if inset then pcall(function() inset.Enabled = true end) end
+    end
+    local backpack = PG:FindFirstChild("backpack")
+    if backpack and backpack:IsA("ScreenGui") then backpack.Enabled = true end
+    local char = LP.Character
+    if char then pcall(function() char:SetAttribute("ReelActive", nil) end) end
+end
+
+-- [6] GUI -------------------------------------------------------------
 local BG       = Color3.fromRGB(16, 18, 24)
 local PANEL    = Color3.fromRGB(25, 28, 36)
 local PANEL_HI = Color3.fromRGB(34, 38, 49)
@@ -322,7 +510,7 @@ end
 
 local main = new("Frame", {
     Name             = "Panel",
-    Size             = UDim2.fromOffset(280, 328),
+    Size             = UDim2.fromOffset(280, 376),
     Position         = UDim2.new(0, 24, 0, 24),
     BackgroundColor3 = BG,
     BorderSizePixel  = 0,
@@ -419,13 +607,14 @@ local function makeRow(y, titleText, hintText)
     return { btn = btn, knob = knob }
 end
 
-local rowAuto  = makeRow(46,  "Auto-Fish",       "Cast, shake, reel otomatis")
-local rowEquip = makeRow(90,  "Auto-Equip Rod",  "Pilih rod dari tas")
-local rowHuman = makeRow(134, "Mode Manusiawi",  "Jeda acak & sesekali meleset")
+local rowAuto    = makeRow(46,  "Auto-Fish",      "Cast, shake, reel otomatis")
+local rowEquip   = makeRow(90,  "Auto-Equip Rod", "Pilih rod dari tas")
+local rowHuman   = makeRow(134, "Mode Manusiawi", "Jeda acak & sesekali meleset")
+local rowInstant = makeRow(178, "Instant Pull",   "Reel/Finish remote (alt)")
 
 local function makeButton(x, w, text, onClick)
     local b = new("TextButton", {
-        Position         = UDim2.fromOffset(x, 182),
+        Position         = UDim2.fromOffset(x, 226),
         Size             = UDim2.fromOffset(w, 28),
         BackgroundColor3 = PANEL_HI,
         BorderSizePixel  = 0,
@@ -451,7 +640,7 @@ end)
 
 local statusLabel = new("TextLabel", {
     Name                   = "Status",
-    Position               = UDim2.fromOffset(14, 220),
+    Position               = UDim2.fromOffset(14, 264),
     Size                   = UDim2.fromOffset(252, 14),
     BackgroundTransparency = 1,
     Font                   = Enum.Font.Gotham,
@@ -463,7 +652,7 @@ local statusLabel = new("TextLabel", {
 
 local statsLabel = new("TextLabel", {
     Name                   = "Stats",
-    Position               = UDim2.fromOffset(14, 238),
+    Position               = UDim2.fromOffset(14, 282),
     Size                   = UDim2.fromOffset(120, 16),
     BackgroundTransparency = 1,
     Font                   = Enum.Font.GothamBold,
@@ -475,7 +664,7 @@ local statsLabel = new("TextLabel", {
 
 local sessionLabel = new("TextLabel", {
     Name                   = "Session",
-    Position               = UDim2.new(1, -134, 0, 238),
+    Position               = UDim2.new(1, -134, 0, 282),
     Size                   = UDim2.fromOffset(120, 16),
     BackgroundTransparency = 1,
     Font                   = Enum.Font.Gotham,
@@ -487,8 +676,8 @@ local sessionLabel = new("TextLabel", {
 
 new("TextLabel", {
     Name                   = "Footer",
-    Position               = UDim2.fromOffset(14, 262),
-    Size                   = UDim2.fromOffset(252, 52),
+    Position               = UDim2.fromOffset(14, 306),
+    Size                   = UDim2.fromOffset(252, 58),
     BackgroundTransparency = 1,
     Font                   = Enum.Font.Gotham,
     TextSize               = 10,
@@ -496,7 +685,7 @@ new("TextLabel", {
     TextWrapped            = true,
     TextXAlignment         = Enum.TextXAlignment.Left,
     TextYAlignment         = Enum.TextYAlignment.Top,
-    Text                   = "F1 = toggle auto-fish · F2 = sembunyikan/tampilkan GUI\nShake: klik shakeui.default · Reel: tahan saat fish di kanan playerbar.\nKalibrasi ulang via Dump Remote/UI tiap update.",
+    Text                   = "F1 = toggle auto-fish · F2 = sembunyikan/tampilkan GUI\nShake: remote RE/LureShake/Shake → fallback Enter / klik + inset.\nInstant Pull: remote RE/Reel/Finish (alt only).",
 }, main)
 
 -- drag window lewat header
@@ -556,8 +745,13 @@ rowHuman.btn.MouseButton1Click:Connect(function()
     setToggleVisual(rowHuman, CFG.humanize)
     print("[fisch] mode manusiawi", CFG.humanize and "AKTIF" or "MATI")
 end)
+rowInstant.btn.MouseButton1Click:Connect(function()
+    CFG.instantReel = not CFG.instantReel
+    setToggleVisual(rowInstant, CFG.instantReel)
+    print("[fisch] instant pull", CFG.instantReel and "AKTIF" or "MATI")
+end)
 
--- [6] AKSI ------------------------------------------------------------
+-- [7] AKSI ------------------------------------------------------------
 local function ensureRod()
     local char = LP.Character
     if not char then return false end
@@ -578,6 +772,7 @@ local function ensureRod()
     return rodEquipped(char:FindFirstChildOfClass("Tool"))
 end
 
+-- fallback auto-reel (kalau Instant Pull mati / server belum konfirmasi)
 local function reel()
     local t0 = os.clock()
     local held = false
@@ -587,8 +782,6 @@ local function reel()
         if on then mouseDown() else mouseUp() end
     end
 
-    -- kalibrasi arah: tahan sebentar, lihat playerbar bergerak ke kanan atau kiri.
-    -- default +1 (tahan = playerbar ke kanan) sesuai mekanik Fisch.
     local sign = 1
     do
         task.wait(jit(0.25, 0.45))
@@ -622,7 +815,7 @@ local function reel()
         if fx and px then
             local delta = (fx - px) * sign
             if math.abs(delta) <= CFG.reelDeadzone then
-                want = held -- tetap tahan: playerbar punya drift alami ke kiri
+                want = held
             else
                 want = delta > 0
             end
@@ -642,27 +835,6 @@ local function reel()
     setHold(false)
     if not STATE.enabled then return "cancelled" end
     return "timeout"
-end
-
-local function tryShake(lastShakeAt, nextGap)
-    if not CFG.autoShake then return lastShakeAt, nextGap end
-    local now = os.clock()
-    if now - lastShakeAt < nextGap then return lastShakeAt, nextGap end
-    if CFG.humanize and math.random() < CFG.shakeSkipChance then
-        return now - nextGap + jit(0.09, 0.16), nextGap -- tunda sebentar, tidak reset penuh
-    end
-    local btn = findShakeButton()
-    if not btn then return lastShakeAt, nextGap end
-    local ok, pos, size = pcall(function() return btn.AbsolutePosition, btn.AbsoluteSize end)
-    if not ok or not pos then return lastShakeAt, nextGap end
-    local x, y
-    if size and size.X >= 2 and size.Y >= 2 then
-        x, y = pos.X + size.X * 0.5, pos.Y + size.Y * 0.5
-    else
-        x, y = pos.X, pos.Y -- default 0x0 berposisi di titik tengah tombol
-    end
-    clickAt(x, y)
-    return now, jitT(CFG.shakeGap)
 end
 
 local function runCycle()
@@ -685,27 +857,83 @@ local function runCycle()
 
     setStatus("Menunggu gigitan...")
     local started, bitten = os.clock(), false
-    local lastShakeAt, nextShakeGap = 0, 0
+    local nextShakeAt = 0
     while STATE.enabled and (os.clock() - started) < CFG.biteTimeout do
         if findMinigame() or bitePrompt() then
             bitten = true
             break
         end
-        lastShakeAt, nextShakeGap = tryShake(lastShakeAt, nextShakeGap)
+        local now = os.clock()
+        if CFG.autoShake and now >= nextShakeAt and shakeGui() then
+            if CFG.humanize and math.random() < CFG.shakeSkipChance then
+                nextShakeAt = now + jit(0.08, 0.16)
+            else
+                local t0 = os.clock()
+                local sr = CFG.shakeViaRemote and getShakeRemote() or nil
+                if sr then
+                    local okFire = pcall(function() sr:FireServer() end)
+                    if not okFire then
+                        CFG.shakeViaRemote = false
+                        print("[fisch] remote shake gagal — fallback tombol/Enter")
+                    end
+                    nextShakeAt = t0 + jitT(CFG.shakeGap)
+                else
+                    local okShake = doShake()
+                    if okShake then
+                        nextShakeAt = math.max(os.clock(), t0 + jitT(CFG.shakeGap))
+                    else
+                        nextShakeAt = os.clock() + jit(0.07, 0.12)
+                    end
+                end
+            end
+        end
         task.wait(jitT(CFG.bitePoll))
     end
     if not bitten or not STATE.enabled then return "fail" end
 
     setStatus("Melepas kail...")
+    if CFG.instantReel then
+        local r = findMinigame()
+        local waitStart = os.clock()
+        while STATE.enabled and not r and (os.clock() - waitStart) < 2.0 do
+            task.wait(0.05)
+            r = findMinigame()
+        end
+        local remote = r and getReelFinishRemote() or nil
+        if r and remote and STATE.enabled then
+            setStatus("Menarik instan...")
+            task.wait(jitT(CFG.instantDelay))
+            if not STATE.enabled then return "fail" end
+            local okFire = finishReelRemote(remote)
+            if okFire then
+                local deadline = os.clock() + jitT(CFG.instantVerify)
+                local confirmed = false
+                while STATE.enabled and os.clock() < deadline do
+                    if not reelGui() or not bobberPresent() then confirmed = true break end
+                    task.wait(0.05)
+                end
+                if confirmed then
+                    closeReelGui()
+                    restoreReelHud()
+                    setStatus("Tangkapan masuk")
+                    return "done"
+                end
+                print("[fisch] instant belum terkonfirmasi — lanjut auto-reel")
+            end
+        end
+    end
+
+    setStatus("Melepas kail...")
     local res = reel()
     if res == "closed" then
+        restoreReelHud()
         setStatus("Tangkapan masuk")
         return "done"
     end
     return "fail"
 end
 
--- [7] SESI -----------------------------------------------------------
+-- [8] SESI -----------------------------------------------------------
 local function runSession()
     STATE.sessionStart  = os.clock()
     STATE.sessionActive = true
@@ -748,7 +976,7 @@ local function runSession()
     print(("[fisch] sesi selesai — tangkapan=%d"):format(STATE.catches))
 end
 
--- [8] EVENT & RUNNER -------------------------------------------------
+-- [9] EVENT & RUNNER -------------------------------------------------
 UIS.InputBegan:Connect(function(input, processed)
     if processed then return end
     if input.KeyCode == Enum.KeyCode.F1 then
@@ -795,5 +1023,6 @@ end)
 
 setToggleVisual(rowEquip, CFG.autoEquip)
 setToggleVisual(rowHuman, CFG.humanize)
+setToggleVisual(rowInstant, CFG.instantReel)
 setToggleVisual(rowAuto, false)
-print("[fisch] suite v3 dimuat (kalibrasi dump v2: shakeui + reel) — F1 toggle, F2 sembunyikan GUI")
+print("[fisch] suite v4.1 dimuat (shake remote + fallback Enter/klik, instant reel RE/Reel/Finish) — F1 toggle, F2 sembunyikan GUI")
