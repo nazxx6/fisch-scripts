@@ -1,9 +1,9 @@
 --!nocheck
 -- language: Luau (Roblox executor script)
--- game: Fisch - dump diagnostik lengkap untuk kalibrasi hint
--- executor: Delta; tanpa hook/metatable/CoreGui; hanya baca instance + sinyal baca
--- pemakaian: tempel di Delta saat sudah masuk Fisch -> Execute -> cast manual 1x
---            sampai minigame selesai -> laporan otomatis keluar (90 dtk / F4 / tombol).
+-- game: Fisch - dump v2 (fokus event mancing; baseline bersih; tunggu loading selesai)
+-- executor: Delta; tanpa hook/metatable; hanya baca instance + sinyal baca
+-- pemakaian: di Fisch (sudah load penuh, rod terpasang) -> Execute -> cast manual 1x
+--            -> selesaikan minigame -> Selesai & Simpan / F4 / tunggu 90 dtk.
 
 local Players           = game:GetService("Players")
 local UIS               = game:GetService("UserInputService")
@@ -14,21 +14,21 @@ local LP = Players.LocalPlayer
 local PG = LP:FindFirstChild("PlayerGui")
 
 local CFG = {
-    duration     = 90,
-    poll         = 0.15,
-    nearRadius   = 260,
-    maxGuiTree   = 260,
-    maxTextIndex = 70,
-    maxRemote    = 160,
-    maxWsStatic  = 70,
-    maxWsEvents  = 220,
-    maxEvents    = 900,
-    maxTreeLines = 90,
-    wsHints      = { "bobber", "bob", "float", "bite", "fish", "rod", "reel", "minigame", "water", "bait" },
+    duration        = 90,
+    loadTimeout     = 120,
+    poll            = 0.12,
+    nearRadius      = 300,
+    maxEvents       = 350,
+    maxSubtreeLines = 70,
+    maxSubtrees     = 8,
+    maxRemoteLines  = 80,
+    maxList         = 90,
+    wsHints = { "bobber", "float", "bite", "fish", "rod", "reel", "minigame", "bait", "hook", "cast", "waterlevel" },
+    remoteHints = { "fishing", "rod", "bobber", "reel", "minigame", "catch", "cast", "shake", "hook", "bait" },
 }
 
--- [1] BUFFER & UTIL ----------------------------------------------------
-local out, events, conns = {}, {}, {}
+-- [1] UTIL --------------------------------------------------------------
+local out, events, subtrees, conns = {}, {}, {}, {}
 
 local function sect(title)
     out[#out + 1] = ""
@@ -40,6 +40,19 @@ local function q(s)
     s = tostring(s):gsub("[\r\n\t]", " ")
     if #s > 80 then s = s:sub(1, 77) .. "..." end
     return '"' .. s .. '"'
+end
+
+local function bstr(b)
+    if b == nil then return "?" end
+    return tostring(b)
+end
+
+local function matchesAny(name, hints)
+    local n = tostring(name):lower()
+    for _, h in ipairs(hints) do
+        if n:find(h, 1, true) then return true end
+    end
+    return false
 end
 
 local function tagsOf(inst)
@@ -79,6 +92,13 @@ local function textOf(obj)
     return nil
 end
 
+local function enabledOf(obj)
+    if obj == nil then return nil end
+    local ok, en = pcall(function() return obj.Enabled end)
+    if ok then return en end
+    return nil
+end
+
 local function guiSummary(obj)
     local ok, s = pcall(function()
         local size = obj.AbsoluteSize
@@ -106,7 +126,7 @@ local function getRoot()
     return c:FindFirstChild("HumanoidRootPart")
 end
 
--- [2] HUD + SKIP LIST --------------------------------------------------
+-- [2] HUD + SKIP LIST ---------------------------------------------------
 local function new(cls, props, parent)
     local o = Instance.new(cls)
     for k, v in pairs(props) do o[k] = v end
@@ -142,7 +162,7 @@ if PG then
         TextSize = 13,
         TextColor3 = Color3.fromRGB(235, 238, 245),
         TextXAlignment = Enum.TextXAlignment.Left,
-        Text = "Fisch Dump",
+        Text = "Fisch Dump v2",
     }, frame)
     new("TextLabel", {
         Position = UDim2.fromOffset(12, 24),
@@ -154,7 +174,7 @@ if PG then
         TextXAlignment = Enum.TextXAlignment.Left,
         TextWrapped = true,
         TextYAlignment = Enum.TextYAlignment.Top,
-        Text = "1) Cast manual 1x, selesaikan minigame sampai ikan masuk.\n2) F4 atau tombol kanan = cetak + simpan laporan.",
+        Text = "Tunggu status siap -> cast manual 1x, selesaikan minigame sampai ikan masuk -> F4 atau tombol kanan.",
     }, frame)
     statusLabel = new("TextLabel", {
         Position = UDim2.fromOffset(12, 88),
@@ -193,7 +213,7 @@ local function isSkipped(inst)
     return false
 end
 
--- [3] DUMP STATIS ------------------------------------------------------
+-- [3] STATIS RINGKAS ----------------------------------------------------
 local pv = "?"
 pcall(function() pv = tostring(game.PlaceVersion) end)
 
@@ -204,95 +224,42 @@ line("GameId       : " .. tostring(game.GameId))
 line("PlaceVersion : " .. pv)
 line("JobId        : " .. tostring(game.JobId))
 line("LocalPlayer  : " .. LP.Name .. " (" .. tostring(LP.UserId) .. ")")
-line("LP attrs     : " .. extraOf(LP))
 
-sect("REPLICATEDSTORAGE TREE (depth<=3)")
+sect("REPLICATEDSTORAGE (anak langsung)")
 do
-    local count = 0
-    local function rec(parent, depth)
-        if count >= CFG.maxTreeLines then return end
-        for _, c in ipairs(parent:GetChildren()) do
-            if count >= CFG.maxTreeLines then return end
-            count += 1
-            line(string.rep("  ", depth - 1) .. c.ClassName .. " '" .. c.Name .. "'" .. extraOf(c))
-            if depth < 3 and #c:GetChildren() > 0 then rec(c, depth + 1) end
-        end
+    local n = 0
+    for _, c in ipairs(ReplicatedStorage:GetChildren()) do
+        if n >= CFG.maxList then break end
+        n += 1
+        line(("- %s '%s'%s"):format(c.ClassName, c.Name, extraOf(c)))
     end
-    local ok = pcall(rec, ReplicatedStorage, 1)
-    line(("ditampilkan: %d%s"):format(count, ok and "" or " (scan terputus)"))
 end
 
-sect("REMOTES")
+sect("REMOTES (filter kata kunci mancing)")
 do
     local total, shown = 0, 0
-    local function scan(container, label)
-        local ok = pcall(function()
-            for _, d in ipairs(container:GetDescendants()) do
-                if d:IsA("RemoteEvent") or d:IsA("RemoteFunction") or d:IsA("UnreliableRemoteEvent") then
-                    total += 1
-                    if shown < CFG.maxRemote then
-                        shown += 1
-                        line(("[%s] %s %s%s"):format(label, d.ClassName, d:GetFullName(), extraOf(d)))
-                    end
+    local ok = pcall(function()
+        for _, d in ipairs(ReplicatedStorage:GetDescendants()) do
+            if d:IsA("RemoteEvent") or d:IsA("RemoteFunction") or d:IsA("UnreliableRemoteEvent") then
+                total += 1
+                if shown < CFG.maxRemoteLines and matchesAny(d:GetFullName(), CFG.remoteHints) then
+                    shown += 1
+                    line(("%s %s%s"):format(d.ClassName, d:GetFullName(), extraOf(d)))
                 end
             end
-        end)
-        if not ok then line("gagal scan remote di " .. label) end
-    end
-    scan(ReplicatedStorage, "RS")
-    scan(workspace, "WS")
-    line(("total remote: %d (ditampilkan %d)"):format(total, shown))
+        end
+    end)
+    line(("total remote di ReplicatedStorage: %d | ditampilkan (cocok filter): %d%s"):format(total, shown, ok and "" or " (scan terputus)"))
 end
 
-sect("WORKSPACE")
+sect("WORKSPACE (anak langsung)")
 do
-    local ok = pcall(function()
-        local top = workspace:GetChildren()
-        line(("jumlah anak langsung: %d"):format(#top))
-        for i = 1, math.min(#top, 35) do
-            local c = top[i]
-            line(("- %s '%s'%s"):format(c.ClassName, c.Name, extraOf(c)))
-        end
-        if #top > 35 then line(("... +%d lainnya"):format(#top - 35)) end
-
-        local root = getRoot()
-        local matched, near = 0, 0
-        local mlines, nlines = {}, {}
-        for _, d in ipairs(workspace:GetDescendants()) do
-            if d:IsA("BasePart") or d:IsA("Model") then
-                local n = d.Name:lower()
-                local hit = false
-                for _, h in ipairs(CFG.wsHints) do
-                    if n:find(h, 1, true) then
-                        hit = true
-                        break
-                    end
-                end
-                local pos
-                if d:IsA("BasePart") then
-                    local okp, p = pcall(function() return d.Position end)
-                    if okp then pos = p end
-                else
-                    local okp, p = pcall(function() return d:GetPivot().Position end)
-                    if okp then pos = p end
-                end
-                if hit and matched < CFG.maxWsStatic then
-                    matched += 1
-                    mlines[#mlines + 1] = ("- %s '%s'%s%s"):format(d.ClassName, d.Name,
-                        pos and (" pos=%d,%d,%d"):format(pos.X, pos.Y, pos.Z) or "", extraOf(d))
-                elseif root and pos and (pos - root.Position).Magnitude <= CFG.nearRadius and near < 28 then
-                    near += 1
-                    nlines[#nlines + 1] = ("- %s '%s' dist=%.0f%s"):format(d.ClassName, d.Name,
-                        (pos - root.Position).Magnitude, extraOf(d))
-                end
-            end
-        end
-        line("-- kandidat nama cocok hint --")
-        for _, l in ipairs(mlines) do line(l) end
-        line("-- part/model dalam radius " .. CFG.nearRadius .. " dari root --")
-        for _, l in ipairs(nlines) do line(l) end
-    end)
-    if not ok then line("scan workspace gagal sebagian") end
+    local n = 0
+    for _, c in ipairs(workspace:GetChildren()) do
+        if n >= CFG.maxList then break end
+        n += 1
+        line(("- %s '%s'%s"):format(c.ClassName, c.Name, extraOf(c)))
+    end
 end
 
 sect("KARAKTER, TOOL & BACKPACK")
@@ -330,93 +297,24 @@ do
     end
 end
 
-sect("PLAYERSCRIPTS & PLAYERGUI (level atas)")
+sect("PLAYERGUI (ScreenGui level atas)")
 do
-    local ps = LP:FindFirstChild("PlayerScripts")
-    if ps then
+    if PG then
         local n = 0
-        for _, c in ipairs(ps:GetChildren()) do
-            if n >= 40 then break end
-            n += 1
-            line(("- PlayerScripts/%s (%s)"):format(c.Name, c.ClassName))
-            for _, g in ipairs(c:GetChildren()) do
-                if n >= 40 then break end
-                if g:IsA("LuaSourceContainer") or g:IsA("Folder") then
-                    n += 1
-                    line(("    %s/%s (%s)"):format(c.Name, g.Name, g.ClassName))
-                end
-            end
-        end
-    else
-        line("PlayerScripts tidak ditemukan")
-    end
-    if PG then
         for _, c in ipairs(PG:GetChildren()) do
+            if n >= CFG.maxList then break end
             if not isSkipped(c) then
-                line(("- PlayerGui/%s (%s)%s"):format(c.Name, c.ClassName, extraOf(c)))
+                n += 1
+                line(("- %s '%s' enabled=%s%s"):format(c.ClassName, c.Name, bstr(enabledOf(c)), extraOf(c)))
             end
         end
+        line(("total anak PlayerGui: %d"):format(#PG:GetChildren()))
     else
         line("PlayerGui tidak ditemukan")
     end
 end
 
-sect("PLAYERGUI TREE")
-do
-    if PG then
-        local guiCount = 0
-        local function recGui(parent, depth)
-            if guiCount >= CFG.maxGuiTree then return end
-            for _, c in ipairs(parent:GetChildren()) do
-                if guiCount >= CFG.maxGuiTree then return end
-                if not isSkipped(c) then
-                    if c:IsA("ScreenGui") or c:IsA("LayerCollector") then
-                        guiCount += 1
-                        local ok, en = pcall(function() return c.Enabled end)
-                        line(string.rep("  ", depth - 1) .. ("%s '%s' enabled=%s%s"):format(
-                            c.ClassName, c.Name, tostring(ok and en or "?"), extraOf(c)))
-                    elseif c:IsA("GuiObject") then
-                        guiCount += 1
-                        line(string.rep("  ", depth - 1) .. guiSummary(c) .. extraOf(c))
-                    end
-                    if depth < 6 and #c:GetChildren() > 0 then
-                        recGui(c, depth + 1)
-                    end
-                end
-            end
-        end
-        local ok = pcall(recGui, PG, 1)
-        line(("ditampilkan: %d%s"):format(guiCount, ok and "" or " (scan terputus)"))
-    else
-        line("PlayerGui tidak ditemukan")
-    end
-end
-
-sect("TEKS VISIBEL (TextLabel/TextButton/TextBox)")
-do
-    if PG then
-        local tcount = 0
-        local ok = pcall(function()
-            for _, d in ipairs(PG:GetDescendants()) do
-                if tcount >= CFG.maxTextIndex then break end
-                if not isSkipped(d) and (d:IsA("TextLabel") or d:IsA("TextButton") or d:IsA("TextBox")) then
-                    local t = textOf(d)
-                    if t then
-                        local okv, vis = pcall(function() return d.Visible end)
-                        if okv and vis then
-                            tcount += 1
-                            line(("- %s '%s' text=%s"):format(d.ClassName, d.Name, q(t)))
-                        end
-                    end
-                end
-            end
-        end)
-        if not ok then line("scan teks terputus") end
-        line(("ditampilkan: %d"):format(tcount))
-    end
-end
-
--- [4] EVENT DINAMIS ----------------------------------------------------
+-- [4] BASELINE + EVENT DINAMIS -----------------------------------------
 local evStart = os.clock()
 local function ev(kind, msg)
     if #events >= CFG.maxEvents then return end
@@ -424,52 +322,53 @@ local function ev(kind, msg)
 end
 local function track(c) conns[#conns + 1] = c end
 
-if PG then
-    track(PG.DescendantAdded:Connect(function(d)
-        if isSkipped(d) then return end
-        if d:IsA("GuiObject") then
-            ev("+gui", guiSummary(d) .. extraOf(d) .. "  path=" .. d:GetFullName())
-        elseif d:IsA("ScreenGui") or d:IsA("LayerCollector") then
-            local ok, en = pcall(function() return d.Enabled end)
-            ev("+gui", ("%s '%s' enabled=%s%s path=%s"):format(
-                d.ClassName, d.Name, tostring(ok and en or "?"), extraOf(d), d:GetFullName()))
-        end
-    end))
-end
+local prevVisible, prevText = {}, {}
 
-do
-    local wsEvCount = 0
-    track(workspace.DescendantAdded:Connect(function(d)
-        if wsEvCount >= CFG.maxWsEvents then return end
-        if not (d:IsA("BasePart") or d:IsA("Model") or d:IsA("Tool")) then return end
-        local n = d.Name:lower()
-        local hit = false
-        for _, h in ipairs(CFG.wsHints) do
-            if n:find(h, 1, true) then
-                hit = true
-                break
+local function snapshotBaseline()
+    prevVisible, prevText = {}, {}
+    if not PG then return end
+    for _, d in ipairs(PG:GetDescendants()) do
+        if not isSkipped(d) and d:IsA("GuiObject") then
+            local okv, vis = pcall(function() return d.Visible end)
+            if okv and vis then
+                prevVisible[d] = true
+                if d:IsA("TextLabel") or d:IsA("TextButton") or d:IsA("TextBox") then
+                    prevText[d] = textOf(d) or ""
+                end
             end
         end
-        local pos
-        if d:IsA("BasePart") then
-            local okp, p = pcall(function() return d.Position end)
-            if okp then pos = p end
-        else
-            local okp, p = pcall(function() return d:GetPivot().Position end)
-            if okp then pos = p end
+    end
+end
+
+local subtreeSeen = {}
+
+local function capturable(obj)
+    local ok, area = pcall(function() return obj.AbsoluteSize.X * obj.AbsoluteSize.Y end)
+    if ok and area >= 2500 then return true end
+    return matchesAny(tostring(obj.Name), CFG.wsHints)
+end
+
+local function captureSubtree(root)
+    if root == nil or subtreeSeen[root] or #subtrees >= CFG.maxSubtrees then return end
+    subtreeSeen[root] = true
+    local lines, count = {}, 0
+    local function rec(parent, depth)
+        if count >= CFG.maxSubtreeLines then return end
+        for _, c in ipairs(parent:GetChildren()) do
+            if count >= CFG.maxSubtreeLines then return end
+            if c:IsA("GuiObject") and not isSkipped(c) then
+                count += 1
+                subtreeSeen[c] = true
+                lines[#lines + 1] = string.rep("  ", depth) .. guiSummary(c) .. extraOf(c)
+                rec(c, depth + 1)
+            end
         end
-        local r = getRoot()
-        local dist
-        if r and pos then dist = (pos - r.Position).Magnitude end
-        if hit or (dist and dist <= CFG.nearRadius) then
-            wsEvCount += 1
-            ev("+ws", ("%s '%s'%s%s%s"):format(
-                d.ClassName, d.Name,
-                pos and (" pos=%d,%d,%d"):format(pos.X, pos.Y, pos.Z) or "",
-                dist and (" dist=%.0f"):format(dist) or "",
-                extraOf(d)))
-        end
-    end))
+    end
+    rec(root, 1)
+    subtrees[#subtrees + 1] = {
+        head = "### SUBTREE " .. root:GetFullName() .. " | " .. guiSummary(root) .. extraOf(root),
+        lines = lines,
+    }
 end
 
 track(UIS.InputBegan:Connect(function(input, processed)
@@ -477,91 +376,18 @@ track(UIS.InputBegan:Connect(function(input, processed)
     if input.KeyCode == Enum.KeyCode.F4 then finishRequested = true end
 end))
 
-local prevVisible, prevText = {}, {}
-local lastEquipped = ""
-
-local function pollOnce()
-    local char = getChar()
-    local eq = ""
-    if char then
-        local t = char:FindFirstChildOfClass("Tool")
-        eq = t and t.Name or ""
-    end
-    if eq ~= lastEquipped then
-        lastEquipped = eq
-        ev("tool", ("equipped '%s'"):format(eq == "" and "(kosong)" or eq))
-    end
-    if not PG then return end
-
-    local seen, seenText = {}, {}
-    for _, d in ipairs(PG:GetDescendants()) do
-        if not isSkipped(d) and d:IsA("GuiObject") then
-            local okv, vis = pcall(function() return d.Visible end)
-            if okv and vis then
-                seen[d] = true
-                if not prevVisible[d] then
-                    ev("~vis", guiSummary(d) .. extraOf(d) .. "  path=" .. d:GetFullName())
-                end
-                local isTxt = d:IsA("TextLabel") or d:IsA("TextButton") or d:IsA("TextBox")
-                if isTxt then
-                    local t = textOf(d) or ""
-                    seenText[d] = t
-                    if prevVisible[d] and prevText[d] ~= nil and prevText[d] ~= t then
-                        ev("txt", ("%s '%s' %s -> %s  path=%s"):format(
-                            d.ClassName, d.Name, q(prevText[d]), q(t), d:GetFullName()))
-                    end
-                end
-            end
-        end
-    end
-
-    for d in pairs(prevVisible) do
-        if not seen[d] then
-            local ok, area = pcall(function()
-                return d.AbsoluteSize.X * d.AbsoluteSize.Y
-            end)
-            local nm = tostring(d.Name):lower()
-            local named = false
-            for _, h in ipairs(CFG.wsHints) do
-                if nm:find(h, 1, true) then
-                    named = true
-                    break
-                end
-            end
-            if (ok and area > 8000) or named then
-                ev("~hid", guiSummary(d) .. "  path=" .. d:GetFullName())
-            end
-        end
-    end
-
-    prevVisible = seen
-    prevText = seenText
+local function isLoaded()
+    if not PG then return false end
+    local loading = PG:FindFirstChild("loading")
+    if loading and loading:IsA("ScreenGui") and enabledOf(loading) == true then return false end
+    local shutdown = PG:FindFirstChild("shutdown")
+    if shutdown and shutdown:IsA("ScreenGui") and enabledOf(shutdown) == true then return false end
+    local c = LP.Character
+    if not c or not c:FindFirstChild("HumanoidRootPart") then return false end
+    return true
 end
 
-local tDyn = os.clock()
-
-if PG then
-    task.spawn(function()
-        while not finishRequested do
-            local ok, err = pcall(pollOnce)
-            if not ok then ev("err", tostring(err)) end
-            task.wait(CFG.poll)
-        end
-    end)
-end
-
-task.spawn(function()
-    while not finishRequested do
-        if statusLabel then
-            local left = math.max(0, CFG.duration - (os.clock() - tDyn))
-            statusLabel.Text = ("event: %d | sisa %ds | F4 = selesai"):format(#events, math.ceil(left))
-        end
-        if (os.clock() - tDyn) >= CFG.duration then finishRequested = true end
-        task.wait(0.2)
-    end
-end)
-
--- [5] FINISH & LAPORAN -------------------------------------------------
+-- [5] FINISH ------------------------------------------------------------
 local function finish()
     if finishRequested == "done" then return end
     finishRequested = "done"
@@ -572,35 +398,36 @@ local function finish()
     local report = {}
     for _, l in ipairs(out) do report[#report + 1] = l end
     report[#report + 1] = ""
-    report[#report + 1] = "==== EVENT DINAMIS (urutan waktu) ===="
-    if #events == 0 then report[#report + 1] = "(tidak ada event tertangkap)" end
+    report[#report + 1] = "==== EVENTS (hanya perubahan setelah baseline) ===="
+    if #events == 0 then report[#report + 1] = "(tidak ada event)" end
     for _, l in ipairs(events) do report[#report + 1] = l end
+    for _, st in ipairs(subtrees) do
+        report[#report + 1] = ""
+        report[#report + 1] = st.head
+        for _, l in ipairs(st.lines) do report[#report + 1] = l end
+    end
 
     report[#report + 1] = ""
-    report[#report + 1] = "==== RINGKASAN NAMA UNIK DI EVENT ===="
+    report[#report + 1] = "==== RINGKASAN NAMA UNIK (event) ===="
     local uniq, order = {}, {}
     for _, l in ipairs(events) do
-        local rest = l:match("%]%s+%S+%s+(.*)$")
-        if rest then
-            local nm = rest:match("'([^']+)'")
-            local kind = l:match("%]%s+(%S+)%s+")
-            if nm and kind then
-                local key = kind .. "|" .. nm
-                if not uniq[key] then
-                    uniq[key] = true
-                    order[#order + 1] = key
-                end
+        local kind = l:match("%]%s+(%S+)%s+")
+        local nm = l:match("'([^']+)'")
+        if kind and nm then
+            local key = kind .. "|" .. nm
+            if not uniq[key] then
+                uniq[key] = true
+                order[#order + 1] = key
             end
         end
     end
     table.sort(order)
     for _, k in ipairs(order) do report[#report + 1] = k end
-    report[#report + 1] = ("total event: %d%s | total baris: %d"):format(
-        #events, #events >= CFG.maxEvents and " (terpotong)" or "", #report)
+    report[#report + 1] = ("total event: %d%s | total baris: %d | subtree: %d"):format(
+        #events, #events >= CFG.maxEvents and " (terpotong)" or "", #report, #subtrees)
 
     local full = table.concat(report, "\n")
-
-    local fname = "fisch-dump-" .. os.date("%Y%m%d-%H%M%S") .. ".txt"
+    local fname = "fisch-dump2-" .. os.date("%Y%m%d-%H%M%S") .. ".txt"
     local saved, clip = false, false
     if type(writefile) == "function" then
         saved = pcall(function() writefile(fname, full) end)
@@ -609,18 +436,168 @@ local function finish()
         clip = pcall(function() setclipboard(full) end)
     end
 
-    print(("==== [fisch-dump] selesai: %d baris, %d event ===="):format(#report, #events))
-    print("file     : " .. (saved and (fname .. " (workspace Delta)") or "tidak tersimpan (writefile tidak tersedia)"))
+    print(("==== [fisch-dump2] selesai: %d event, %d subtree, %d baris ===="):format(#events, #subtrees, #report))
+    print("file     : " .. (saved and fname or "gagal tersimpan (writefile tidak tersedia)"))
     print("clipboard: " .. (clip and "ya (tempel ke chat / file)" or "tidak"))
-
-    local chunk = 25
-    for i = 1, #report, chunk do
-        local last = math.min(i + chunk - 1, #report)
-        print(("[dump %d-%d]\n%s"):format(i, last, table.concat(report, "\n", i, last)))
+    for _, l in ipairs(order) do print("[ringkas] " .. l) end
+    if not saved and not clip then
+        local chunk = 25
+        for i = 1, #report, chunk do
+            local last = math.min(i + chunk - 1, #report)
+            print(("[dump %d-%d]\n%s"):format(i, last, table.concat(report, "\n", i, last)))
+        end
     end
-    print("[fisch-dump] selesai. Salin file/clipboard dan kirim ke chat.")
+    print("[fisch-dump2] buka file di workspace Delta atau tempel clipboard ke chat.")
 end
 
-while not finishRequested do task.wait(0.1) end
-task.wait(0.2)
+-- [6] RUNNER ------------------------------------------------------------
+local loadStart = os.clock()
+while not finishRequested do
+    if isLoaded() then break end
+    if (os.clock() - loadStart) >= CFG.loadTimeout then break end
+    if statusLabel then
+        statusLabel.Text = ("menunggu game siap... %ds | F4 = batal"):format(
+            math.ceil(CFG.loadTimeout - (os.clock() - loadStart)))
+    end
+    task.wait(0.25)
+end
+
+if not finishRequested then
+    task.wait(1.5)
+    snapshotBaseline()
+
+    if PG then
+        track(PG.DescendantAdded:Connect(function(d)
+            if isSkipped(d) then return end
+            if d:IsA("GuiObject") then
+                ev("+gui", guiSummary(d) .. extraOf(d) .. "  path=" .. d:GetFullName())
+                if capturable(d) then captureSubtree(d) end
+            elseif d:IsA("ScreenGui") or d:IsA("LayerCollector") then
+                ev("+gui", ("%s '%s' enabled=%s%s path=%s"):format(
+                    d.ClassName, d.Name, bstr(enabledOf(d)), extraOf(d), d:GetFullName()))
+            end
+        end))
+    end
+
+    do
+        local wsEvCount = 0
+        track(workspace.DescendantAdded:Connect(function(d)
+            if wsEvCount >= 120 then return end
+            if not (d:IsA("BasePart") or d:IsA("Model") or d:IsA("Tool")) then return end
+            local hit = matchesAny(tostring(d.Name), CFG.wsHints)
+            local pos
+            if d:IsA("BasePart") then
+                local okp, p = pcall(function() return d.Position end)
+                if okp then pos = p end
+            else
+                local okp, p = pcall(function() return d:GetPivot().Position end)
+                if okp then pos = p end
+            end
+            local r = getRoot()
+            local dist
+            if r and pos then dist = (pos - r.Position).Magnitude end
+            if hit or (dist and dist <= CFG.nearRadius) then
+                wsEvCount += 1
+                ev("+ws", ("%s '%s'%s%s%s"):format(
+                    d.ClassName, d.Name,
+                    pos and (" pos=%d,%d,%d"):format(pos.X, pos.Y, pos.Z) or "",
+                    dist and (" dist=%.0f"):format(dist) or "",
+                    extraOf(d)))
+            end
+        end))
+    end
+
+    local lastEquipped = ""
+
+    local function pollOnce()
+        local char = getChar()
+        local eq = ""
+        if char then
+            local t = char:FindFirstChildOfClass("Tool")
+            eq = t and t.Name or ""
+        end
+        if eq ~= lastEquipped then
+            lastEquipped = eq
+            ev("tool", ("equipped '%s'"):format(eq == "" and "(kosong)" or eq))
+        end
+        if not PG then return end
+
+        local seen, seenText = {}, {}
+        local newlyVisible, textChanges = {}, {}
+        for _, d in ipairs(PG:GetDescendants()) do
+            if not isSkipped(d) and d:IsA("GuiObject") then
+                local okv, vis = pcall(function() return d.Visible end)
+                if okv and vis then
+                    seen[d] = true
+                    if not prevVisible[d] then
+                        newlyVisible[d] = true
+                    end
+                    local isTxt = d:IsA("TextLabel") or d:IsA("TextButton") or d:IsA("TextBox")
+                    if isTxt then
+                        local t = textOf(d) or ""
+                        seenText[d] = t
+                        if prevVisible[d] and prevText[d] ~= nil and prevText[d] ~= t then
+                            textChanges[#textChanges + 1] = { d, prevText[d], t }
+                        end
+                    end
+                end
+            end
+        end
+
+        local topNew = {}
+        for d in pairs(newlyVisible) do
+            local p = d.Parent
+            if not (p and p:IsA("GuiObject") and newlyVisible[p]) then
+                topNew[#topNew + 1] = d
+            end
+        end
+        for _, d in ipairs(topNew) do
+            ev("~vis", guiSummary(d) .. extraOf(d) .. "  path=" .. d:GetFullName())
+            if capturable(d) then captureSubtree(d) end
+        end
+        for _, ch in ipairs(textChanges) do
+            local d = ch[1]
+            ev("txt", ("%s '%s' %s -> %s  path=%s"):format(
+                d.ClassName, d.Name, q(ch[2]), q(ch[3]), d:GetFullName()))
+        end
+
+        for d in pairs(prevVisible) do
+            if not seen[d] then
+                local ok, area = pcall(function() return d.AbsoluteSize.X * d.AbsoluteSize.Y end)
+                local named = matchesAny(tostring(d.Name), CFG.wsHints)
+                if (ok and area > 12000) or named then
+                    ev("~hid", guiSummary(d) .. "  path=" .. d:GetFullName())
+                end
+            end
+        end
+
+        prevVisible = seen
+        prevText = seenText
+    end
+
+    local tDyn = os.clock()
+
+    task.spawn(function()
+        while not finishRequested do
+            local ok, err = pcall(pollOnce)
+            if not ok then ev("err", tostring(err)) end
+            task.wait(CFG.poll)
+        end
+    end)
+
+    task.spawn(function()
+        while not finishRequested do
+            if statusLabel then
+                local left = math.max(0, CFG.duration - (os.clock() - tDyn))
+                statusLabel.Text = ("SIAP: cast sekarang | event %d | sisa %ds"):format(#events, math.ceil(left))
+            end
+            if (os.clock() - tDyn) >= CFG.duration then finishRequested = true end
+            task.wait(0.2)
+        end
+    end)
+
+    while not finishRequested do task.wait(0.1) end
+    task.wait(0.2)
+end
+
 finish()
