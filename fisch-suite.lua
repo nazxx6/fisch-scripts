@@ -1,16 +1,18 @@
 --!nocheck
 -- language: Luau (Roblox executor script)
--- game: Fisch (live 1.83.0 / PlaceVersion 5350) — suite auto-fish v4
+-- game: Fisch (live 1.83.0 / PlaceVersion 5350) — suite auto-fish v4.2
 -- executor: Delta (VIM key + klik koordinat; fallback mouse1press)
--- jejak: tanpa hook, tanpa edit metatable, tanpa CoreGui; GUI di PlayerGui nama generik
+-- jejak: tanpa hook / metatable / UI inti; GUI di PlayerGui nama generik
 -- kalibrasi live dump v2 + source client Fisch v608:
 --   rod    = Tool tag 'RodTool' / nama '... Rod' di Backpack atau Character
 --   bobber = MeshPart tag 'BobberPart' (attr EquippedBobber=Stock)
 --   shake  = ScreenGui 'shakeui' -> safezone.<ButtonName> (ImageButton 'default', pindah posisi tiap klik)
---            auto-shake utama: FireServer packages.Net['RE/LureShake/Shake'] (identik klik game).
---            fallback: Enter (CAS) / klik tombol + GuiService:GetGuiInset().
+--            utama: Enter (CAS LureShakeClick) / klik tombol -> game jalankan onShake lokal
+--            (animasi pindah + ripple + remote RE/LureShake/Shake). fallback: remote langsung.
+--            jeda >= 0.28s supaya tidak kena cooldown game 0.25/ShakeScale.
 --   reel   = ScreenGui 'reel' (attr reelstyle=default) -> bar.fish vs bar.playerbar
 --            selesai instan: RemoteEvent packages.Net['RE/Reel/Finish'] {e=100,p=true,l={},d={SlashCount=0}}
+--            verifikasi 2 tahap (retry sekali) sebelum fallback auto-reel.
 -- pemakaian: khusus akun alt. F1 toggle auto-fish, F2 sembunyikan/tampilkan GUI.
 
 local Players            = game:GetService("Players")
@@ -38,14 +40,14 @@ local CFG = {
     bitePoll        = { 0.05, 0.09 },
 
     autoShake       = true,   -- shake otomatis selama menunggu gigitan
-    shakeViaRemote  = true,   -- utama: FireServer RE/LureShake/Shake (identik dgn klik game)
-    shakeKey        = Enum.KeyCode.Return, -- fallback: ContextActionService LureShakeClick (Enter)
-    shakeGap        = { 0.20, 0.28 },      -- jeda target (efektif ~0.3s, cooldown game 0.25s)
+    shakeViaRemote  = true,   -- izinkan fallback remote RE/LureShake/Shake jika input lokal bisu
+    shakeKey        = Enum.KeyCode.Return, -- ContextActionService LureShakeClick (Enter)
+    shakeGap        = { 0.28, 0.34 },      -- harus > cooldown game 0.25/ShakeScale
     shakeSkipChance = 0.12,                -- sesekali lewatkan 1 kesempatan (manusiawi)
 
     instantReel     = true,             -- selesaikan reel instan via remote RE/Reel/Finish
-    instantDelay    = { 0.35, 0.70 },   -- jeda setelah reel muncul sebelum remote
-    instantVerify   = { 1.0, 1.6 },    -- batas waktu cek konfirmasi (dipoll tiap 0.05s)
+    instantDelay    = { 0.30, 0.60 },   -- jeda setelah reel muncul sebelum remote
+    instantVerify   = { 1.6, 2.2 },     -- batas cek konfirmasi per percobaan (poll tiap 0.05s)
 
     reelHoldMilli   = { 0.045, 0.085 }, -- periode update keputusan saat reel fallback
     reelDeadzone    = 6,                -- px toleransi posisi playerbar vs fish
@@ -329,7 +331,7 @@ local function rippleSet(zone)
     return set
 end
 
-local shakeRuntime = { prefer = "key", warned = false }
+local shakeRuntime = { mode = nil, warned = false }
 
 -- remote asli yang dipanggil onShake() game: Net:RemoteEvent("LureShake/Shake"):FireServer()
 -- (tanpa argumen, sama persis dengan klik tombol SHAKE; server yang memutuskan timer habis)
@@ -354,53 +356,72 @@ local function getShakeRemote()
     return nil
 end
 
-local function shakeAction(mode, btn)
+-- mode 'key' / 'click' memicu onShake() lokal game (animasi tombol + ripple + remote ikut terkirim)
+-- mode 'remote' hanya FireServer untuk server, tanpa efek visual lokal
+local function shakeInput(mode, sg)
     if mode == "key" then
         if not (CFG.preferVIM and VIM) then return false end
         local ok = sendKey(CFG.shakeKey, true)
-        task.wait(jit(0.025, 0.055))
+        task.wait(jit(0.022, 0.042))
         sendKey(CFG.shakeKey, false)
         return ok
+    elseif mode == "click" then
+        local cx, cy = buttonCenter(findShakeButton(sg))
+        if not cx then return false end
+        return clickAt(cx, cy)
+    elseif mode == "remote" then
+        if not CFG.shakeViaRemote then return false end
+        local sr = getShakeRemote()
+        if not sr then return false end
+        return pcall(function() sr:FireServer() end)
     end
-    local cx, cy = buttonCenter(btn)
-    if not cx then return false end
-    return clickAt(cx, cy)
+    return false
+end
+
+local function tryShakeMode(mode, sg)
+    local zone = sg:FindFirstChild("safezone") or sg
+    local btn = findShakeButton(sg)
+    local beforeX, beforeY = buttonCenter(btn)
+    local beforeRipples = rippleSet(zone)
+    if not shakeInput(mode, sg) then return false end
+    if mode == "remote" then return true end
+
+    local t0 = os.clock()
+    repeat
+        task.wait(0.035)
+        local nowRipples = rippleSet(zone)
+        for r in pairs(nowRipples) do
+            if not beforeRipples[r] then return true end
+        end
+        local cX, cY = buttonCenter(btn)
+        if beforeX and cX and (math.abs(cX - beforeX) > 2.5 or math.abs(cY - beforeY) > 2.5) then
+            return true
+        end
+        if btn and btn.Parent == nil then return true end
+    until os.clock() - t0 >= 0.18
+    return false
 end
 
 local function doShake()
     local sg = shakeGui()
     if not sg then return false end
-    local btn = findShakeButton(sg)
-    if not btn then return false end
-    local zone = sg:FindFirstChild("safezone") or sg
-    local beforeX, beforeY = buttonCenter(btn)
-    local beforeRipples = rippleSet(zone)
-    local order = shakeRuntime.prefer == "click" and { "click", "key" } or { "key", "click" }
-
-    for _, mode in ipairs(order) do
-        if not STATE.enabled then return false end
-        if not btn.Parent then return true end
-        shakeAction(mode, btn)
-        task.wait(jit(0.10, 0.15))
-
-        local nowRipples = rippleSet(zone)
-        local newRipple = false
-        for r in pairs(nowRipples) do
-            if not beforeRipples[r] then newRipple = true break end
-        end
-        local cX, cY = buttonCenter(btn)
-        local moved = beforeX and cX
-            and (math.abs(cX - beforeX) > 3 or math.abs(cY - beforeY) > 3)
-
-        if newRipple or moved or not btn.Parent then
-            shakeRuntime.prefer = mode
+    if shakeRuntime.mode then
+        if shakeInput(shakeRuntime.mode, sg) then return true end
+        shakeRuntime.mode = nil
+    end
+    for _, mode in ipairs({ "key", "click", "remote" }) do
+        if not STATE.enabled or not shakeGui() then return false end
+        if tryShakeMode(mode, sg) then
+            shakeRuntime.mode = mode
+            local label = mode == "remote" and "remote RE/LureShake/Shake"
+                or mode == "key" and "Enter (CAS)" or "klik tombol"
+            print("[fisch] shake via " .. label)
             return true
         end
     end
-
     if not shakeRuntime.warned then
         shakeRuntime.warned = true
-        print("[fisch] shake belum terdeteksi — input VIM tidak sampai ke tombol")
+        print("[fisch] shake gagal — tombol & remote tidak merespons")
     end
     return false
 end
@@ -685,7 +706,7 @@ new("TextLabel", {
     TextWrapped            = true,
     TextXAlignment         = Enum.TextXAlignment.Left,
     TextYAlignment         = Enum.TextYAlignment.Top,
-    Text                   = "F1 = toggle auto-fish · F2 = sembunyikan/tampilkan GUI\nShake: remote RE/LureShake/Shake → fallback Enter / klik + inset.\nInstant Pull: remote RE/Reel/Finish (alt only).",
+    Text                   = "F1 = toggle auto-fish · F2 = sembunyikan/tampilkan GUI\nShake: Enter/klik tombol (animasi game) → fallback remote RE/LureShake/Shake.\nInstant Pull: remote RE/Reel/Finish + retry (alt only).",
 }, main)
 
 -- drag window lewat header
@@ -866,24 +887,14 @@ local function runCycle()
         local now = os.clock()
         if CFG.autoShake and now >= nextShakeAt and shakeGui() then
             if CFG.humanize and math.random() < CFG.shakeSkipChance then
-                nextShakeAt = now + jit(0.08, 0.16)
+                nextShakeAt = now + jit(0.07, 0.14)
             else
-                local t0 = os.clock()
-                local sr = CFG.shakeViaRemote and getShakeRemote() or nil
-                if sr then
-                    local okFire = pcall(function() sr:FireServer() end)
-                    if not okFire then
-                        CFG.shakeViaRemote = false
-                        print("[fisch] remote shake gagal — fallback tombol/Enter")
-                    end
-                    nextShakeAt = t0 + jitT(CFG.shakeGap)
+                local t0 = now
+                local okShake = doShake()
+                if okShake then
+                    nextShakeAt = math.max(os.clock(), t0 + jitT(CFG.shakeGap))
                 else
-                    local okShake = doShake()
-                    if okShake then
-                        nextShakeAt = math.max(os.clock(), t0 + jitT(CFG.shakeGap))
-                    else
-                        nextShakeAt = os.clock() + jit(0.07, 0.12)
-                    end
+                    nextShakeAt = math.max(os.clock(), t0 + jit(0.08, 0.14))
                 end
             end
         end
@@ -904,22 +915,32 @@ local function runCycle()
             setStatus("Menarik instan...")
             task.wait(jitT(CFG.instantDelay))
             if not STATE.enabled then return "fail" end
-            local okFire = finishReelRemote(remote)
-            if okFire then
+            local confirmed, usedAttempt = false, 0
+            for attempt = 1, 2 do
+                if not finishReelRemote(remote) then break end
+                usedAttempt = attempt
                 local deadline = os.clock() + jitT(CFG.instantVerify)
-                local confirmed = false
                 while STATE.enabled and os.clock() < deadline do
                     if not reelGui() or not bobberPresent() then confirmed = true break end
                     task.wait(0.05)
                 end
-                if confirmed then
-                    closeReelGui()
-                    restoreReelHud()
-                    setStatus("Tangkapan masuk")
-                    return "done"
+                if confirmed or not STATE.enabled then break end
+                if attempt == 1 then
+                    task.wait(jit(0.12, 0.22))
                 end
-                print("[fisch] instant belum terkonfirmasi — lanjut auto-reel")
             end
+            if confirmed then
+                if usedAttempt > 1 then
+                    print("[fisch] instant berhasil di percobaan ke-" .. usedAttempt)
+                end
+                closeReelGui()
+                restoreReelHud()
+                setStatus("Tangkapan masuk")
+                return "done"
+            end
+            if not STATE.enabled then return "fail" end
+            print(("[fisch] instant belum terkonfirmasi (gui=%s bobber=%s) — lanjut auto-reel"):format(
+                reelGui() and "ada" or "hilang", bobberPresent() and "ada" or "hilang"))
         end
     end
 
@@ -1025,4 +1046,4 @@ setToggleVisual(rowEquip, CFG.autoEquip)
 setToggleVisual(rowHuman, CFG.humanize)
 setToggleVisual(rowInstant, CFG.instantReel)
 setToggleVisual(rowAuto, false)
-print("[fisch] suite v4.1 dimuat (shake remote + fallback Enter/klik, instant reel RE/Reel/Finish) — F1 toggle, F2 sembunyikan GUI")
+print("[fisch] suite v4.2 dimuat (shake Enter/klik → fallback remote, instant reel RE/Reel/Finish + retry) — F1 toggle, F2 sembunyikan GUI")
